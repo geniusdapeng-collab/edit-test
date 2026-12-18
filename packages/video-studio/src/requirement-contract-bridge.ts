@@ -10,7 +10,7 @@ import {
   verifiedRequirementContract, type FrozenSegmentContract, type RequirementCast, type RequirementRecord
 } from "./requirement-contract.js";
 import {
-  WorkloomLLMEngine, nativeChatJsonObjectRouteCurrent, nativeChatJsonSyntaxRouteCurrent, nativeChatJsonSyntaxCorrected,
+  WorkloomLLMEngine, nativeChatJsonObjectCorrected, nativeChatJsonObjectRouteCurrent, nativeChatJsonSyntaxRouteCurrent, nativeChatJsonSyntaxCorrected,
   nativeReasonCompleted, nativeReasonFailure, nativeSceneResponseRouteCurrent, nativeSceneResponseSource,
   sameNativeSceneResponseRoute, nativeRiskResponseRouteCurrent, nativeRiskResponseSource, sameNativeRiskResponseRoute, type LLMReasonResult,
 } from "./llm-adapter.js";
@@ -22,6 +22,8 @@ import {
   type RequirementAuthorityOptions
 } from "./requirement-authority.js";
 import type { PrdAuthority } from "./prd-authority.js";
+import { containsPortraitExample, portraitDiscoveryOutput, portraitSceneOutput, unwrapPortraitRiskText } from "./requirement-portrait-discovery.js";
+import { constrainSceneControls, narrativeShotControls, sceneControlInstructions, verifySceneControls } from "./narrative-shot-controls.js";
 
 type Method = (this: RequirementRecord, ...args: unknown[]) => unknown;
 interface SceneWireEvidence {
@@ -45,6 +47,7 @@ type SceneSyntaxRecovery = {
       previousSyntaxFailures: readonly Readonly<{ requestSha256: string; responseSha256: string; rawSha256: string }>[] }
 );
 type SceneDraft = Readonly<{ body: string; hash: string; recovery?: Readonly<SceneSyntaxRecovery> }>;
+type RiskTextReceipt = NonNullable<ReturnType<typeof unwrapPortraitRiskText>>["receipt"];
 interface Scope {
   metadata: RequirementRecord;
   cast?: RequirementCast;
@@ -58,6 +61,7 @@ interface Scope {
   segments?: FrozenSegmentContract;
   sceneResponsesSchema?: true;
   riskResponsesSchema?: true;
+  portraitRiskText?: { discovery: RequirementRecord; receipt: RiskTextReceipt };
   sceneSyntaxRecovery?: Readonly<{
     discovery: RequirementRecord;
     receipt: Readonly<SceneSyntaxRecovery & { sceneHash: string }>;
@@ -104,8 +108,7 @@ function boundedAudiencePrompt(original: string, portrait: boolean): string {
     return "根据本次 G2 做受众分析，说明观众为什么能理解故事。"
       + original.slice(nativeAudienceIntro.length, analysis)
       + "\n\n受众假设仅说明可能的感受、理解与动机。情绪触发和内容期望只依据 G2 已有内容，"
-      + "不另编情节、道具、台词或出现时点，不指定镜头、事件次数或声音方案，不把推测写成客户要求。"
-      + original.slice(format);
+      + "不另编情节、道具、台词或出现时点，不指定镜头、事件次数或声音方案，不把推测写成客户要求。";
   }
   const rules = nativeAudienceAnalysis.replace(nativeAudienceRule,
     "3. contentExpectations 以可观察的画面、动作与原生声场描述观众如何理解或分享本片。"
@@ -153,17 +156,30 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
     + "\n";
 }
 
-function portraitScenePrompt(prompt: string, original: unknown): string {
+function narrativeScenePrompt(prompt: string, original: unknown, controlled: boolean): string {
   // structuredScenePrompt has already verified this entire terminal vendor
   // block. Search only after the source fields and before the intent appendix.
   const sourceEnd = typeof original === "string" ? original.lastIndexOf("\n\n请设计 ") : -1;
-  const start = prompt.indexOf("\n3. 场景按叙事节奏排列", sourceEnd);
+  const start = prompt.indexOf("\n2. 每个场景必须有 emotionalBeat", sourceEnd);
   const last = "【时长铁律】所有场景时长之和≈目标时长；climax 场景时长必须≥任一其他场景的1.3倍——重点不突出等于没有重点。";
   const end = prompt.indexOf(last, start);
   if (sourceEnd < 0 || start < sourceEnd || end <= start) {
     requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "SceneArchitect 叙事指令边界发生变化");
   }
-  return prompt.slice(0, start)
+  let body = prompt.slice(0, start);
+  if (controlled) {
+    const rule = "逐节点内容、数量和时长仍由本次模型创作，输出前核对节点数与时长之和；不得用预制节点或返回后补值替代。";
+    const from = body.indexOf("场景数量与逐节点时长由本次模型根据叙事自行决定", sourceEnd);
+    const schema = body.indexOf("本次实际 SceneArchitect 响应 JSON Schema", from);
+    const endRule = body.indexOf(rule, schema);
+    if (from !== sourceEnd + 2 || schema <= from || endRule <= schema) {
+      requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "精控场景指令边界发生变化");
+    }
+    body = body.slice(0, from) + body.slice(schema, endRule)
+      + "\n1. 按本次精控顺序创作完整节点，逐项核对每镜时长，再核对全片总时长。";
+  }
+  return body
+    + "\n2. 主体节点 scenes[i] 须按枚举选择 emotionalBeat，index 从 1 开始连续递增。"
     + "\n3. 依 G2 和实际时长安排节奏与结尾。每场 purpose 写清可拍画面和叙事作用，keyElements 填 1–3 个真实可见元素。"
     + "\n4. 逐场核对动作起止、接触对象、受力、位置、运动方向与结果。跨场衔接人物造型、可见道具状态、光线和声源，"
     + "变化须有可见可听的依据。目的、关键元素和动作不能互相矛盾。逐段核对同一事件的先后和出现次数。"
@@ -455,7 +471,14 @@ export function installRequirementContractBridge(
       if (contract.ownerAudience !== (typeof ownerAudience === "string" && ownerAudience.trim() ? ownerAudience : null)) {
         throw new RequirementContractError("REQUIREMENT_AUDIENCE_CHANGED", "G3 与本次宿主冻结的客户受众口径不一致");
       }
-      const report = renderRequirementContract(contract, requirementRecord(metadata, "G3 metadata"));
+      let report = renderRequirementContract(contract, requirementRecord(metadata, "G3 metadata"));
+      const riskText = scope.portraitRiskText;
+      if (riskText) {
+        if (riskText.discovery !== discovery || riskText.receipt.riskHash !== requirementHash(riskText.discovery.riskAssessment)) {
+          throw new RequirementContractError("REQUIREMENT_DISCOVERY_CHANGED", "G3 未绑定本次风险文本结构转换记录");
+        }
+        report += "\n\n## 原生风险文本结构转换记录\n" + JSON.stringify(riskText.receipt) + "\n";
+      }
       const evidence = scope.sceneSyntaxRecovery;
       if (!evidence) return report;
       if (evidence.discovery !== discovery || evidence.receipt.sceneHash !== requirementHash(evidence.discovery.sceneStructure)) {
@@ -474,6 +497,11 @@ export function installRequirementContractBridge(
       check(scope); bindReceiver(scope, this);
       const cast = scopeCast(scope);
       const portrait = portraitDiscoveryContext(scope, cast, input);
+      const controls = !scope.authority ? narrativeShotControls(scope.metadata) : undefined;
+      if (controls && Number(requirementRecord(input, "本次精控上游输入").duration_sec)
+        !== controls.reduce((sum, shot) => sum + shot.duration, 0)) {
+        throw new RequirementContractError("CONTROL_SHOT_DURATION", "精控镜长之和与本次 G2 不一致");
+      }
       const brief = scope.authority && scope.metadata.brief !== undefined
         ? requirementRecord(scope.metadata.brief, "冻结客户 Brief") : {};
       const techniqueOnly = typeof brief.requirements === "string"
@@ -485,8 +513,9 @@ export function installRequirementContractBridge(
       }
       const agents = requirementRecord(this.agents, "需求洞察 agents");
       let sceneDraft: SceneDraft | undefined;
-      if (scope.sceneSyntaxRecovery) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本次运行已有绑定校正证据的原生洞察");
-      const inputHash = scope.authority || portrait ? requirementHash(input) : undefined;
+      let riskTextReceipt: RiskTextReceipt | undefined;
+      if (scope.sceneSyntaxRecovery || scope.portraitRiskText) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "本次运行已有绑定校正证据的原生洞察");
+      const inputHash = scope.authority || portrait || controls ? requirementHash(input) : undefined;
       const originalEngine = this;
       const requireActiveScope = () => {
         guard(scope, () => {
@@ -525,10 +554,11 @@ export function installRequirementContractBridge(
         };
         return [name, view];
       }));
-      if (scope.authority || portrait) {
+      if (scope.authority || portrait || controls) {
         for (const [name, label] of [
           ["audience", "AudienceProfiler"], ["risk", "RiskAssessor"], ["reference", "ReferenceCurator"],
         ] as const) {
+          if (!scope.authority && !portrait && name !== "risk") continue;
           const agent = requirementRecord(guardedAgents[name], label);
           const run = method(agent, "run"), call = method(agent, "_callLLM"), build = method(agent, "_buildPrompt");
           const agentView = Object.create(agent) as RequirementRecord;
@@ -540,7 +570,8 @@ export function installRequirementContractBridge(
             const techniqueReference = name === "reference" && (techniqueOnly || !!portrait);
             const riskSchema = name === "risk" && scope.riskResponsesSchema
               ? guard(scope, () => verifiedNativeRiskSchema(schema)) : undefined;
-            const effectiveSchema = riskSchema ?? (techniqueReference ? techniqueReferenceSchema(schema) : schema);
+            const effectiveSchema = riskSchema ?? (techniqueReference ? techniqueReferenceSchema(schema)
+              : portrait && name === "risk" ? verifiedNativeRiskSchema(schema) : schema);
             const runView = Object.create(this) as RequirementRecord;
             let pendingFeedback = "", attemptFeedback = "";
             let started = false, correctionUsed = false;
@@ -550,6 +581,8 @@ export function installRequirementContractBridge(
             let currentRisk: LLMReasonResult | undefined;
             let currentRiskData: { body: RequirementRecord; sha256: string } | undefined;
             let riskBasePrompt: string | undefined;
+            let portraitResponse: LLMReasonResult | undefined;
+            const portraitChat = portrait && this.llmEngine instanceof WorkloomLLMEngine ? this.llmEngine : undefined;
             if (portrait && !riskSchema) {
               // The native engine appends the entire story after the agent's
               // instructions. Keep the story intact and close the data block
@@ -557,16 +590,29 @@ export function installRequirementContractBridge(
               const model = requirementRecord(this.llmEngine, label + " 已守护模型");
               const reason = method(model, "reasonStructured");
               const fields = Object.keys(requirementRecord(requirementRecord(effectiveSchema, label).properties, label));
-              const directive = "输入资料结束。按末尾 JSON Schema 输出数据实例。"
-                + "顶层字段只可使用 " + fields.join("、") + "。"
-                + "不要输出 schema 定义、角色档案或分析过程。每项用简短完整的句子表达，逐个核对数组长度与数据类型。"
-                + "字符串内的引语使用中文引号，以 ASCII 双引号包住键名和字符串。";
               runView.llmEngine = Object.create(model, {
                 reasonStructured: { value: async (prompt: unknown, nativeSchema: unknown, options: unknown) => {
                   requireActiveScope();
                   if (typeof prompt !== "string" || nativeSchema !== effectiveSchema) throw unverified("本次输入或结构变化");
-                  const result = await Reflect.apply(reason, model, [prompt + "\n\n" + directive, nativeSchema, options]);
+                  const prior = portraitResponse;
+                  if (portraitChat && (!WorkloomLLMEngine.supportsStructuredReviewProof(portraitChat)
+                    || (prior && !(prior.success ? nativeChatJsonObjectRouteCurrent : nativeChatJsonSyntaxRouteCurrent)(portraitChat, prior)))) {
+                    throw unverified("模型路由或原生校正证据已失效");
+                  }
+                  const full = prompt + portraitDiscoveryOutput(name, fields, attemptFeedback);
+                  const result = await Reflect.apply(reason, model, [full, nativeSchema, options]) as LLMReasonResult;
                   requireActiveScope();
+                  // The vendor returns result.data even for a failed envelope.
+                  // Check completion before letting it unwrap the response.
+                  if (portraitChat) {
+                    if (!nativeReasonCompleted(result)) throw unverified("未收到可验证的模型响应");
+                    if (result.success ? !nativeChatJsonObjectRouteCurrent(portraitChat, result)
+                      || (prior && !(prior.success ? nativeChatJsonObjectCorrected : nativeChatJsonSyntaxCorrected)(prior, result))
+                      : !nativeChatJsonSyntaxRouteCurrent(portraitChat, result)) {
+                      throw unverified("原生需求响应缺少完整唯一的同路由 JSON 证据");
+                    }
+                    portraitResponse = result;
+                  } else if (result?.success !== true) throw unverified("未收到可验证的模型响应");
                   return result;
                 } },
               });
@@ -653,7 +699,7 @@ export function installRequirementContractBridge(
               if ((frozenSilent || portrait) && name === "audience") {
                 prompt = guard(scope, () => boundedAudiencePrompt(original, !!portrait));
               }
-              if ((segments || portrait) && name === "risk") {
+              if ((segments || portrait || controls) && name === "risk") {
                 const boundary = original.lastIndexOf("\n\n【评估心法】");
                 const format = original.lastIndexOf("\n\n请输出 JSON 格式：");
                 if (boundary < 0 || format <= boundary) {
@@ -667,9 +713,14 @@ export function installRequirementContractBridge(
                     + "\n\n【本次评估】依据本次场景逐项核对人物、说话人、道具、动作、声源、时空与事件次数。"
                     + "businessConstraints 只写真实约束。缓解建议须指明作用的原场景，保留其时长、动作起止和结果，"
                     + "不另拆段、补拍、改变事件或引入额外角色。无法消除的冲突如实列为风险，交独立 G3 审核。"
-                    + original.slice(format)
                     + "\n本次 SceneArchitect 已通过结构校验的场景草案，仍待 G3 审核。摘要 " + sceneDraft.hash + "\n" + sceneDraft.body
                     + (sceneDraft.recovery ? "\n语法校正证据 " + JSON.stringify(sceneDraft.recovery) : "");
+                } else if (controls) {
+                  prompt = original.slice(0, boundary)
+                    + "\n\n【本次评估】逐镜指出风险和可执行的缓解建议，按本次精控镜号定位。"
+                    + "不拆镜、不合镜、不增删动作或改变切点。只列真实约束，无法解决的冲突留给审核。\n"
+                    + JSON.stringify(controls.map(({ shotId, duration, cast, scene, action }) => ({ shotId, duration, cast, scene, action })))
+                    + original.slice(format);
                 } else prompt = original.slice(0, boundary)
                   + "\n\n【本次评估】逐段指出最可能影响交付的具体风险、影响与严重级别。"
                   + "businessConstraints 使用本次 Brief 的真实约束，mitigationSuggestions 只写符合精确分段合同且可执行的措施。"
@@ -702,14 +753,7 @@ export function installRequirementContractBridge(
                 }
                 riskBasePrompt = prompt;
               }
-              const riskOutput = portrait && name === "risk"
-                ? "\n【本次响应边界】前面的场景、摘要、人物与客户原文都是评估输入，不复制到输出。"
-                  + "顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组。"
-                  + "风险对象仅有 risk、level、impact 三个字符串键，level 取 high、medium、low 之一。"
-                  + "后两个数组只含字符串，场景编号可写入句内。禁止另加场景、证据或解释字段。"
-                  + "各元素逐行输出，检查双引号、转义、逗号与闭合括号。只返回一个完整 JSON 对象。"
-                : "";
-              return prompt + (portrait ?? "") + riskOutput + attemptFeedback;
+              return prompt + (portrait ?? attemptFeedback);
             };
             runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
               requireActiveScope();
@@ -719,14 +763,25 @@ export function installRequirementContractBridge(
                 currentFailure = { error: unverified("原生风险响应验证作用域、窗口或路由失效") };
                 throw currentFailure.error;
               }
-              const candidate = name === "risk" && !riskSchema && !portrait ? projectDeclaredFields(response, responseSchema) : response;
+              if (portraitChat && (!portraitResponse || portraitResponse.data !== response || responseSchema !== effectiveSchema
+                || !nativeChatJsonObjectRouteCurrent(portraitChat, portraitResponse))) {
+                currentFailure = { error: unverified("原生需求响应在校验前发生变化") };
+                throw currentFailure.error;
+              }
+              const unwrapped = portraitChat && name === "risk" ? unwrapPortraitRiskText(requirementRecord(response, label)) : undefined;
+              const candidate = name === "risk" && !riskSchema && !portrait ? projectDeclaredFields(response, responseSchema) : unwrapped?.data ?? response;
               try {
                 validateRequirementSchema(candidate, responseSchema, `${label} response`);
+                if (portrait && containsPortraitExample(candidate)) {
+                  pendingFeedback = "\n上次响应仍有格式示例文字。按本次原文完整重写。";
+                  throw unverified("响应仍有格式示例文字");
+                }
                 if (techniqueReference) validateTechniqueReferences(candidate);
+                if (unwrapped) riskTextReceipt = unwrapped.receipt;
               }
               catch (error) {
                 currentFailure = { error };
-                pendingFeedback = structuredRiskFeedback(error) || structuredDiscoveryFeedback(error);
+                pendingFeedback ||= structuredRiskFeedback(error) || structuredDiscoveryFeedback(error);
                 throw error;
               }
               return structuredClone(candidate);
@@ -758,6 +813,14 @@ export function installRequirementContractBridge(
         requireActiveScope();
         finalSceneFailure = undefined;
         const effectiveSchema = structuredSceneSchema(schema, segments);
+        if (controls) {
+          try { constrainSceneControls(effectiveSchema, controls, Number(requirementRecord(value, "本次场景输入").duration_sec)); }
+          catch (error) {
+            // The native outer catch invokes _fallback even before dispatch.
+            if (error instanceof RequirementContractError) finalSceneFailure = error;
+            throw error;
+          }
+        }
         const runView = Object.create(this) as RequirementRecord;
         // The pinned agent defaults to two tries. Only this private view gets
         // a third loop slot; _callLLM admits it solely with both native proofs.
@@ -786,6 +849,10 @@ export function installRequirementContractBridge(
             reason: { value: async (...args: unknown[]) => {
               const slot = activeSlot;
               if (!slot) throw unverifiedScene();
+              if (portrait) {
+                if (typeof args[0] !== "string") throw unverifiedScene();
+                args[0] += portraitSceneOutput(String(cast.characters[0]!.id), attemptFeedback, !!controls) + strictSceneJsonPresentation;
+              }
               if (portraitChat) {
                 // The native structured Chat adapter binds the measured completion
                 // to the current engine, schema and usage. No Responses route switch.
@@ -962,9 +1029,17 @@ export function installRequirementContractBridge(
             creativeContext: input,
           });
           const prompt = structuredScenePrompt(original, input, effectiveSchema, segments, intentContract);
-          return (portrait ? portraitScenePrompt(prompt, original) + portrait : prompt)
-            + structuredSceneInstructions(cast, audience(scope), segments)
-            + (portrait || segments && scope.sceneResponsesSchema ? strictSceneJsonPresentation : "") + attemptFeedback;
+          let instructions = structuredSceneInstructions(cast, audience(scope), segments);
+          if (controls) {
+            const choice = /^自行决定开场、零个或多个主体节点和结尾；[^\n]*\n/gmu;
+            if ([...instructions.matchAll(choice)].length !== 1) {
+              throw new RequirementContractError("REQUIREMENT_VENDOR_UNAVAILABLE", "精控场景数量指令边界发生变化");
+            }
+            instructions = instructions.replace(choice, () => sceneControlInstructions(controls));
+          }
+          return (portrait || controls ? narrativeScenePrompt(prompt, original, !!controls) + (portrait ?? "") : prompt)
+            + instructions
+            + (segments && scope.sceneResponsesSchema ? strictSceneJsonPresentation : "") + (portrait ? "" : attemptFeedback);
         };
         runView._validateAndFill = function (this: RequirementRecord, response: unknown, responseSchema: unknown) {
           requireActiveScope();
@@ -972,7 +1047,21 @@ export function installRequirementContractBridge(
           const upstream = requirementRecord(input, "SceneArchitect 上游输入");
           try {
             validateRequirementSchema(response, responseSchema);
-            requirementScenes(response, cast, upstream.duration_sec, scope.metadata.brief ?? {});
+            if (portrait && containsPortraitExample(response)) {
+              pendingFeedback = "\n上次响应仍有格式示例文字。按本次原文完整重写场景。";
+              currentSceneFailure = new RequirementContractError("REQUIREMENT_SCENE_UNVERIFIED", "SceneArchitect 仍有格式示例文字");
+              throw currentSceneFailure;
+            }
+            const scenes = requirementScenes(response, cast, upstream.duration_sec, scope.metadata.brief ?? {});
+            if (controls) {
+              try { verifySceneControls(controls, scenes, response); }
+              catch (error) {
+                if (!(error instanceof RequirementContractError)) throw error;
+                pendingFeedback = "\n上次场景与精控方案不一致。按本次逐镜数据完整重写，核对主体节点索引、时长和出镜要求。";
+                currentSceneFailure = error;
+                throw error;
+              }
+            }
             if (segments || portrait) {
               if (segments) validateFrozenSceneTiming(response, segments);
               if (!nativeSceneBody || sceneDraft) {
@@ -1025,8 +1114,9 @@ export function installRequirementContractBridge(
       const result = await awaited(scope, () => Reflect.apply(discover, engineView, [input]));
       if (currentScope() !== scope) throw new RequirementContractError("REQUIREMENT_SCOPE_CLOSED", "需求洞察结束时运行作用域已经关闭");
       const record = requirementRecord(result, "实际需求洞察结果");
-      if (portrait) requireActiveScope();
-      requirementScenes(record.sceneStructure, cast, requirementRecord(input, "上游输入").duration_sec, scope.metadata.brief ?? {});
+      if (portrait || controls) requireActiveScope();
+      const scenes = requirementScenes(record.sceneStructure, cast, requirementRecord(input, "上游输入").duration_sec, scope.metadata.brief ?? {});
+      if (controls) verifySceneControls(controls, scenes, record.sceneStructure);
       if (segments || portrait) {
         if (segments) validateFrozenSceneTiming(record.sceneStructure, segments);
         if (sceneDraft?.hash !== requirementHash(record.sceneStructure)) {
@@ -1034,6 +1124,12 @@ export function installRequirementContractBridge(
         }
       }
       const bound = { ...record, audienceAuthority: audience(scope) ?? null, audienceProfileStatus: "model-hypothesis" };
+      if (riskTextReceipt) {
+        if (riskTextReceipt.riskHash !== requirementHash(record.riskAssessment)) {
+          throw new RequirementContractError("REQUIREMENT_DISCOVERY_CHANGED", "风险响应与文本结构转换记录不符");
+        }
+        scope.portraitRiskText = { discovery: bound, receipt: riskTextReceipt };
+      }
       if (sceneDraft?.recovery) {
         if (scope.sceneSyntaxRecovery) requirementAuthorityFailure("REQUIREMENT_DISCOVERY_CHANGED", "同一运行不能替换已绑定的原生场景校正证据");
         scope.sceneSyntaxRecovery = Object.freeze({ discovery: bound,

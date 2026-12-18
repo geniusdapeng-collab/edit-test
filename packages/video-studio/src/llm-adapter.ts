@@ -98,6 +98,7 @@ const nativeStructuredChatRoutes = new WeakMap<object, {
   binding: ReviewDispatchBinding;
   receipt: ChatResult;
   schemaOptionsSha256: string;
+  production?: { controls: ReviewDispatchBinding; timeout: number; options: string };
   current: () => boolean;
 }>();
 const nativeSceneResponseSources = new WeakMap<object, NativeSceneResponseSource>();
@@ -233,6 +234,36 @@ function exactNativeChatJsonObject(provider: OpenAiCompatibleProvider, receipt: 
   });
 }
 
+// BaseAgent changes the user prompt, response shape and remaining timeout when
+// requesting a targeted repair. Keep the ordinary schema-matched helpers strict.
+function productionOptions(opts: LLMReasonOptions) {
+  const { timeoutMs, forceJson: _json, ...rest } = opts as LLMReasonOptions & { maxRetries?: number; deadlineMs?: number | null };
+  if (!Number.isFinite(timeoutMs) || !timeoutMs || timeoutMs <= 0 || rest.maxRetries !== 1
+    || !Number.isSafeInteger(rest.maxTokens) || !rest.maxTokens || rest.maxTokens <= 0
+    || !(rest.deadlineMs === null || Number.isFinite(rest.deadlineMs)) || rest.thinking?.type !== "disabled"
+    || !plainDataTree(rest, undefined, 0, structuredChatIdentity)) return undefined;
+  return { timeout: timeoutMs, options: createHash("sha256").update(JSON.stringify(rest)).digest("hex") };
+}
+
+/** Only the original unique measured response can initiate a production correction. */
+export function nativeProductionResponseCurrent(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const proof = nativeStructuredChatRoutes.get(value);
+  const result = value as LLMReasonResult;
+  if (!proof?.production || dispatchReceipts.get(result) !== proof.receipt || !nativeReasonCompleted(result)
+    || ![proof.receipt.promptTokens, proof.receipt.completionTokens].every(n => Number.isSafeInteger(n) && n > 0)) return false;
+  return nativeChatJsonSyntaxRouteCurrent(proof.engine, result) || nativeChatJsonObjectRouteCurrent(proof.engine, result);
+}
+
+export function sameNativeProductionRoute(first: unknown, next: unknown): boolean {
+  if (!nativeProductionResponseCurrent(first) || !nativeProductionResponseCurrent(next)) return false;
+  const a = nativeStructuredChatRoutes.get(first as object)!, b = nativeStructuredChatRoutes.get(next as object)!;
+  return a.engine === b.engine && sameReviewDispatch(a.production!.controls, b.production!.controls)
+    && a.production!.options === b.production!.options && b.production!.timeout <= a.production!.timeout
+    && a.receipt.outputCeiling === b.receipt.outputCeiling && a.receipt.responseId !== b.receipt.responseId
+    && a.receipt.requestHash !== b.receipt.requestHash && a.receipt.responseHash !== b.receipt.responseHash;
+}
+
 /** The corrective result must be a distinct, strictly parsed completion on the same live route. */
 export function nativeChatJsonSyntaxCorrected(first: LLMReasonResult, second: LLMReasonResult): boolean {
   const engine = nativeStructuredChatRoutes.get(first)?.engine;
@@ -294,6 +325,8 @@ export interface WorkloomLLMEngineConfig {
     scene?: string;
     /** Deployment-level model pin. It bypasses tier substitution and fallback. */
     forceModel?: string;
+    /** Host-owned identity of an opt-in narrative job. Never taken from a creative brief. */
+    narrativeReviewRunId?: string;
     /** @deprecated Thinking is owned by scene policy. */
     nonThinking?: boolean;
   };
@@ -398,6 +431,13 @@ function sameReviewDispatch(before: ReviewDispatchBinding, current: ReviewDispat
 
 function structuredPromptFor(prompt: string, schema: unknown): string {
   const schemaText = JSON.stringify(schema, null, 2);
+  if (schema && typeof schema === "object" && dataMember(schema, "type") === "object"
+    && dataMember(schema, "properties") && typeof dataMember(schema, "properties") === "object") {
+    return [prompt, "", "【硬性输出要求】", "【JSON Schema 输出约束】",
+      "只输出一个符合下方约束的完整 JSON 实例。属性名用 properties 内的原键，逐层遵守 required、类型、枚举与数组元素约束。",
+      "每个键只出现一次。不返回约束定义、解释、注释、代码围栏或额外属性。逐项核对英文逗号、引号和括号闭合。",
+      schemaText].join("\n");
+  }
   // The caller supplies actual IDs and field templates independently of illustrative examples.
   return [
     prompt,
@@ -491,6 +531,17 @@ export class WorkloomLLMEngine {
   }
 
   private routeTask(prompt: string, opts: LLMReasonOptions, scene: string): SmartTask {
+    // Separate independent reviews before the model input, wire and receipt hashes are computed.
+    // Writing requests remain byte-identical across runs of this project.
+    const reviewRunId = this.cfg.router?.narrativeReviewRunId;
+    if (reviewRunId !== undefined) {
+      if (!/^RUN-[a-f0-9]{8}$/.test(reviewRunId)) throw new Error("NARRATIVE_REVIEW_RUN_INVALID");
+      if (isRiskResponsesJsonSchema(opts.responsesJsonSchema)
+        || prompt.startsWith("你是一位资深的电影剪辑师和剧本医生。审查整个视频")
+        || prompt.startsWith("你是一位既懂 AI 视频生成模型能力边界、又懂影视制作的技术制片人。")) {
+        prompt += "\n本次独立评审的运行标识为 " + reviewRunId + "，仅供核对本轮素材，不写入输出。";
+      }
+    }
     return {
       action: scene,
       scene,
@@ -667,13 +718,13 @@ export class WorkloomLLMEngine {
         : undefined;
       // Format correction must change the user prompt, but the live route
       // controls and, for Chat, the system message must stay identical.
-      const describeRouteControls = (keepSystem = false) => {
+      const describeRouteControls = (keepSystem = false, normalizeTimeout = false) => {
         if (!WorkloomLLMEngine.supportsStructuredReviewProof(this) || this.#routerRevision !== revision) return undefined;
         const current = attestableRoute(this);
         if (!current || current.router !== router || current.providers !== providers || current.sink !== sink
           || current.router.policy !== policy || (opts.scene ?? current.router.scene ?? this.cfg.scene) !== scene) return undefined;
         const controls = WorkloomLLMEngine.nativeProofMethods.routeTask.call(this, "", opts, scene);
-        return describe.call(this, { ...controls, messages: keepSystem ? controls.messages.slice(0, -1) : [] }, current, false);
+        return describe.call(this, { ...controls, ...(normalizeTimeout ? { timeoutMs: 1 } : {}), messages: keepSystem ? controls.messages.slice(0, -1) : [] }, current, false);
       };
       const sceneRoute = opts.forceJson && opts.responsesJsonSchema?.name === "workloom_scene_architect"
         ? describeRouteControls()
@@ -682,6 +733,8 @@ export class WorkloomLLMEngine {
         ? describeRouteControls(true) : undefined;
       const chatIdentity = opts.forceJson && opts.responsesJsonSchema === undefined ? opts[structuredChatIdentity]?.() : undefined;
       const chatRoute = chatIdentity ? describeRouteControls(true) : undefined;
+      const production = chatRoute ? productionOptions(opts) : undefined;
+      const controls = production ? describeRouteControls(true, true) : undefined;
       const result = await routeSmart(task, providers, sink, { policy });
       if ((result.kind === "answered" || result.kind === "circuit_broken" || result.kind === "reused")
         && result.text) {
@@ -712,7 +765,8 @@ export class WorkloomLLMEngine {
                 && sameReviewDispatch(chatRoute, describeRouteControls(true))
                 && checkChatJsonTransport.call(chatRoute.provider, receipt);
               if (current()) nativeStructuredChatRoutes.set(answer, { engine: this, binding: chatRoute, receipt,
-                schemaOptionsSha256: chatIdentity, current });
+                schemaOptionsSha256: chatIdentity, current,
+                ...(controls && production && !result.budgetExceeded ? { production: { ...production, controls } } : {}) });
             }
           } else {
             const source = readSceneResponseSource.call(nativeProvider, receipt);
@@ -816,7 +870,10 @@ export class WorkloomLLMEngine {
         const riskRoute = nativeRiskResponseRoutes.get(result);
         if (riskRoute) nativeRiskResponseRoutes.set(failure, riskRoute);
         const chat = nativeStructuredChatRoutes.get(result);
-        if (chat) nativeStructuredChatRoutes.set(failure, chat);
+        if (chat) {
+          nativeStructuredChatRoutes.set(failure, chat);
+          if (dispatchReceipts.get(result) === chat.receipt) dispatchReceipts.set(failure, chat.receipt);
+        }
         return failure;
       }
     }

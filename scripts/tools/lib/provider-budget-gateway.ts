@@ -1,3 +1,6 @@
+import { lstatSync } from "node:fs";
+import { weekendUsage } from "./provider-budget-weekend.js";
+import { openNarrativeCache, type NarrativeOptions } from "./provider-budget-narrative.js";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -6,7 +9,7 @@ import { Readable } from "node:stream";
 import { BudgetJournal, type CorrectionOptions, type IncreaseOptions, type RenewalOptions, type Reservation } from "./provider-budget-journal.js";
 import {
   ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, compileClaim, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH, digest,
-  exceededClaim, normalizeApprovedMicroCny, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
+  exceededClaim, normalizeApprovedMicroCny, normalizeBudgetProfile, normalizeBudgetScope, record, responsesSettlement, safeHash, safeTaskId, SEEDANCE_MODEL, SEEDREAM_MODEL, settlementFor,
   type JsonObject, type Settlement,
 } from "./provider-budget-policy.js";
 
@@ -36,6 +39,7 @@ interface GatewayOptions {
   correction?: CorrectionOptions;
   flashWeekendCst?: string;
   serializeText?: boolean;
+  narrative?: NarrativeOptions;
   clientToken: string;
   deepSeekApiKey: string;
   arkApiKey?: string;
@@ -145,24 +149,6 @@ async function safeUpstreamErrorCode(response: Response): Promise<string | null>
   return typeof candidate === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(candidate)
     ? candidate
     : null;
-}
-
-// Verify any redundant accounting fields against the provider-specific usage
-// parser. A missing cache count earns no discount. Conflicts retain the hold.
-function weekendUsage(usage: Settlement, raw: unknown): Settlement {
-  check(usage.kind === "llm" && record(raw) && !Object.hasOwn(raw, "server_tool_use"),
-    "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-  const hit = usage.cachedInputTokens ?? 0;
-  const matches = (field: unknown, value: number) => field === undefined || field === value;
-  for (const details of [raw.prompt_tokens_details, raw.input_tokens_details]) {
-    check(details === undefined || record(details) && matches(details.cached_tokens, hit),
-      "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-  }
-  check(matches(raw.input_tokens, usage.inputTokens) && matches(raw.prompt_tokens, usage.inputTokens)
-    && matches(raw.output_tokens, usage.outputTokens) && matches(raw.completion_tokens, usage.outputTokens)
-    && matches(raw.prompt_cache_hit_tokens, hit) && matches(raw.prompt_cache_miss_tokens, usage.inputTokens - hit),
-  "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
-  return { ...usage, microCny: Math.ceil(usage.microCny / 2) };
 }
 
 function ensureLocalToken(input: string | undefined, expected: Buffer): void {
@@ -296,6 +282,18 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   check(options.serializeText === undefined || options.serializeText === false ||
     (options.serializeText === true && textOnly && approvedMicroCny !== null), "BUDGET_TEXT_QUEUE_INVALID", 503);
   const serial = options.serializeText ? new SerialTextQueue(now) : undefined;
+  const narrative = options.narrative;
+  if (narrative !== undefined) {
+    check(narrative && typeof narrative.scope === "string" && narrative.scope.split("/").length === 3
+      && narrative.scope.split("/").every(safeTaskId) && safeHash(narrative.key)
+      && narrative.key !== deepSeekApiKey && narrative.key !== options.clientToken
+      && serial && profile === "workflow-v2"
+      && !options.retainUnknownCostPath && !options.increase && !options.allocation && !options.rebalance
+      && !options.finalWindow && !options.renewal && !options.correction, "BUDGET_NARRATIVE_OPTIONS_INVALID", 503);
+    check(!lstatSync(options.journalPath + ".narrative", { throwIfNoEntry: false })
+      || lstatSync(options.journalPath, { throwIfNoEntry: false })?.isFile(), "BUDGET_NARRATIVE_CACHE_INVALID", 503);
+  }
+  let cache: ReturnType<typeof openNarrativeCache> | undefined;
   const fetcher = options.fetchImpl ?? directProviderFetch;
   const checkBalance = !options.fetchImpl || options.balancePreflight === true;
   const inFlightPolls = new Map<string, Promise<Upstream>>();
@@ -401,7 +399,21 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     const hash = digest(`${path}\n${wireSha256}`);
     const body = decode(bytes, true);
     const claim = await compileClaim(path, body, scope, (urlHash) => store.image(urlHash), textOnly);
+    const scopeTag = request.headers["x-workloom-narrative-scope"];
+    const runTag = request.headers["x-workloom-narrative-run"];
+    check((scopeTag === undefined && runTag === undefined)
+      || (cache && typeof scopeTag === "string" && typeof runTag === "string"), "BUDGET_NARRATIVE_SCOPE_MISMATCH", 403);
+    const run = cache?.run(scopeTag, runTag, path, body);
     const existing = store.find(hash);
+    const recovery = cache;
+    if (recovery && run && existing) {
+      // Never queue a second attempt for a request still in flight. An
+      // unrelated paid call must settle before reading an older receipt.
+      check(serial && existing.usage, "BUDGET_DUPLICATE_REQUEST", 409);
+      return serial.submit(hash, bytes.length, response, async () => {
+        sendUpstream(response, recovery.replay(existing, run, path));
+      });
+    }
     if (existing?.taskId) {
       sendJson(response, 200, { id: existing.taskId });
       return;
@@ -421,6 +433,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
       }
       // Synchronous validation + append + fsync. No dispatch can enter the
       // event loop between this admission decision and the durable reservation.
+      cache?.beforeReserve(hash);
       store.reserve(hash, wireSha256, claim, body);
       try {
         const maxDuration = claim.kind === "video" ? VIDEO_ACK_TIMEOUT_MS : SYNCHRONOUS_TIMEOUT_MS;
@@ -435,6 +448,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
           const entry = store.find(hash);
           check(entry && usage, "BUDGET_UPSTREAM_USAGE_UNVERIFIED", 502);
           settle(store, entry, entry.weekendAt === undefined ? usage : weekendUsage(usage, upstream.value.usage));
+          cache?.afterSettle(entry, run, path, upstream);
         }
         sendUpstream(response, upstream);
       } catch (error) {
@@ -464,7 +478,7 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
       }
       if (path === "/budget/status") {
         const status = store.status();
-        sendJson(response, 200, { ...status, ...(serial ? { textQueue: serial.status() } : {}), phaseRelays: {
+        sendJson(response, 200, { ...status, ...(cache ? { narrative: cache.status() } : {}), ...(serial ? { textQueue: serial.status() } : {}), phaseRelays: {
           llm: { model: DEEPSEEK_MODEL, path: DEEPSEEK_CHAT_PATH, configured: true, admitted: status.usage.llmCalls,
             ...(profile === "workflow-v2" ? { structuredScenePath: DEEPSEEK_RESPONSES_PATH } : {}) },
           image: { model: SEEDREAM_MODEL, path: ARK_IMAGE_PATH, configured: !textOnly, admitted: status.usage.imageCalls },
@@ -519,7 +533,9 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
       options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance,
       options.finalWindow, options.renewal, options.correction);
+    if (narrative) cache = openNarrativeCache(narrative, options.journalPath, journal, !!options.fetchImpl);
   } catch (error) {
+    journal?.close();
     server.close();
     throw error;
   }

@@ -54,7 +54,9 @@ function fixture(tag = "A") {
       return { success: true, data: structuredClone(data) };
     },
   };
-  const engine = new RequirementDiscoveryEngine({ llmEngine: model, agentTimeoutMs: 2000 });
+  // First use of the real router also loads its provider modules. Keep
+  // that cold start within the test runner's own deadline on busy workers.
+  const engine = new RequirementDiscoveryEngine({ llmEngine: model, agentTimeoutMs: 5_000 });
   const run = () => withRequirementContractScope(metadata, () => engine.discover(input));
   return { metadata, input, scene, prompts, references, engine, run };
 }
@@ -75,6 +77,71 @@ afterEach(() => {
 });
 
 describe("G3 portrait narrative discovery", () => {
+  const controlled = () => {
+    const f = fixture();
+    const shots = [4, 6, 9, 11].map((duration, i) => ({
+      shotId: "Cut-" + (10 - i), sceneId: "林坡", duration, subject: "示例", scene: "林坡",
+      cast: i > 0, action: "停步望向溪面", line: null,
+    }));
+    const nodes = shots.map(({ duration, cast }, i) => ({
+      ...structuredClone(f.scene.opening), duration, ...(i === 1 || i === 2 ? { index: i, emotionalBeat: "rising" } : {}),
+      productionContract: { ...f.scene.opening.productionContract, actions: [{ actorId: cast ? f.metadata.brief.character : "$scene",
+        description: "此处用于核对本次场景的动作" }] },
+    }));
+    Object.assign(f.metadata, { shotControlPlan: { version: 1, shots } });
+    Object.assign(f.scene, { opening: nodes[0], scenes: nodes.slice(1, 3), ending: nodes[3], sceneCount: nodes.length });
+    return { ...f, shots, nodes };
+  };
+
+  it("binds variable cuts in G3 and leaves concurrent automatic allocation unchanged", async () => {
+    const left = controlled(), right = fixture("B");
+    const [result] = await Promise.all([left.run(), right.run()]);
+    expect(result.sceneStructure).toEqual(left.scene);
+    const fixed = left.prompts[1]!;
+    expect(fixed).toContain("逐镜精控已指定 4 镜");
+    expect(fixed).toContain('"slot":"scenes[1]","shotId":"Cut-8","duration":9');
+    expect(fixed).toContain('"slot":"opening","shotId":"Cut-10","duration":4,"cast":false');
+    expect(fixed).not.toMatch(/自行决定开场|根据叙事自行决定|按实际叙事决定长度|climax 场景时长/);
+    expect(right.prompts[1]).toContain("根据叙事自行决定");
+    expect(right.prompts[1]).not.toContain("Cut-8");
+  });
+
+  it("keeps the controlled schema for non-portrait runs without enabling portrait-specific agents", async () => {
+    const f = controlled();
+    f.metadata.characters[0]!.kind = "generated";
+    const result = await f.run();
+    expect(result.sceneStructure).toEqual(f.scene);
+    expect(f.prompts[1]).toContain("逐镜精控已指定 4 镜");
+    expect(f.prompts[1]).not.toContain("唯一生效造型");
+    expect(f.prompts[2]).not.toContain("拆分为2-3个连续特写");
+    expect(f.prompts[2]).toContain("Cut-10");
+    expect(f.prompts[2]).toContain("不拆镜、不合镜");
+  });
+
+  it.each(["index", "duration", "cast"] as const)("rejects %s drift before risk, retries only against the original controls", async kind => {
+    const f = controlled();
+    const original = JSON.stringify(f.scene);
+    if (kind === "index") f.nodes[1]!.index = 2;
+    if (kind === "duration") [f.nodes[1]!.duration, f.nodes[2]!.duration] = [9, 6];
+    if (kind === "cast") f.nodes[1]!.productionContract.actions[0]!.actorId = "$scene";
+    const raw = nativeScene(f, { text: JSON.stringify(f.scene) }, { text: original });
+    const result = await f.run();
+    expect(result.sceneStructure).toEqual(JSON.parse(original));
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(raw.body(1).messages[1].content).toContain("上次场景与精控方案不一致");
+    expect(f.prompts[1]).toContain(original);
+  });
+
+  it.each(["duplicate", "wrong-total", "bounds", "quantity"])("rejects an impossible %s control plan without a scene request", async kind => {
+    const f = controlled();
+    if (kind === "duplicate") f.shots[1]!.shotId = f.shots[0]!.shotId.toLowerCase();
+    if (kind === "wrong-total") f.shots[0]!.duration++;
+    if (kind === "bounds") [f.shots[1]!.duration, f.shots[2]!.duration] = [3, 12];
+    if (kind === "quantity") f.shots.splice(0, 4, { ...f.shots[0]!, duration: 30 });
+    await expect(f.run()).rejects.toThrow(/CONTROL_SHOT|DUPLICATE_SHOT/);
+    expect(f.prompts).toHaveLength(kind === "bounds" || kind === "quantity" ? 1 : 0);
+  });
+
   it("keeps G2, customer text and native ordering while binding the validated scene to risk", async () => {
     const f = fixture();
     const original = structuredClone(f.input);
@@ -185,14 +252,14 @@ describe("G3 portrait narrative discovery", () => {
 });
 
 type Reply = { text: string; id?: string; status?: number; finish?: string; refusal?: string; total?: number };
-function nativeScene(f: ReturnType<typeof fixture>, ...replies: Reply[]) {
+function nativeAgent(f: ReturnType<typeof fixture>, name: "audience" | "scene" | "risk", ...replies: Reply[]) {
   // Exercise the real adapter, parser, accounting and JSON Chat request with
   // an in-memory fetch implementation. No server, service account or sockets.
   const fetchImpl = vi.fn<typeof fetch>(async () => {
     const reply = replies.shift();
-    if (!reply) throw new Error("Unexpected scene call");
+    if (!reply) throw new Error("Unexpected " + name + " call");
     return new Response(JSON.stringify({
-      id: reply.id ?? "scene-" + replies.length, object: "chat.completion", model: "deepseek-flash",
+      id: reply.id ?? name + "-" + replies.length, object: "chat.completion", model: "deepseek-flash",
       choices: [{ index: 0, finish_reason: reply.finish ?? "stop",
         message: { role: "assistant", content: reply.text, refusal: reply.refusal } }],
       usage: { prompt_tokens: 120, completion_tokens: 80, total_tokens: reply.total ?? 200 },
@@ -205,14 +272,179 @@ function nativeScene(f: ReturnType<typeof fixture>, ...replies: Reply[]) {
   const model = new WorkloomLLMEngine({ ...cfg, model: provider.modelId, router: {
     scene: "preproduction", forceModel: provider.modelId, providers: new Map([[provider.modelId, provider]]), sink,
   } });
-  const agent = f.engine.agents.scene!;
+  const agent = f.engine.agents[name]!;
   agent.llmEngine = model;
   agent.maxRetries = 2;
   const body = (i: number) => JSON.parse(String(fetchImpl.mock.calls[i]?.[1]?.body));
   return { fetchImpl, body, sink, model };
 }
 
+function nativeScene(f: ReturnType<typeof fixture>, ...replies: Reply[]) {
+  return nativeAgent(f, "scene", ...replies);
+}
+
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
+const audience = {
+  primaryAudience: { ageRange: "31-35", gender: "all", interestTags: ["音乐", "舞蹈"], consumptionLevel: "medium" },
+  emotionTriggers: ["熟悉的旋律", "节奏的变化"], contentExpectations: ["动作清楚", "保留环境声"],
+};
+const risk = {
+  technicalRisks: [{ risk: "转身时失去平衡", level: "high", impact: "道具与手分离" }],
+  businessConstraints: ["沿用原造型"], mitigationSuggestions: ["开场保持支点可见"],
+};
+
+describe("portrait discovery JSON contracts", () => {
+  it("places valid instance examples after the complete source and removes ambiguous enum alternatives", async () => {
+    const f = fixture();
+    await f.run();
+    const [profile, scene, risks] = f.prompts as [string, string, string];
+    const template = (text: string) => {
+      const at = text.lastIndexOf("【本次数据实例格式】\n");
+      expect(at).toBeGreaterThan(text.lastIndexOf(f.input._originalStoryText));
+      return JSON.parse(text.slice(at).split("\n")[1]!);
+    };
+    expect(profile).not.toMatch(/18-24\|25-30|male\|female/);
+    expect(template(profile).primaryAudience).toMatchObject({ gender: "all", interestTags: [expect.any(String), expect.any(String)] });
+    expect(risks).not.toContain("high|medium|low");
+    expect(template(risks)).toEqual({
+      technicalRisks: [{ risk: expect.any(String), level: "medium", impact: expect.any(String) }],
+      businessConstraints: [expect.any(String)], mitigationSuggestions: [expect.any(String)],
+    });
+    expect(scene).not.toContain("每个场景必须有 emotionalBeat");
+    expect(scene.indexOf("【主体节点格式】")).toBeGreaterThan(scene.indexOf(f.input._originalStoryText));
+    const mid = JSON.parse(scene.split("【主体节点格式】\n")[1]!.split("\n")[0]!);
+    expect(mid.productionContract.actions[0].actorId).toBe(f.metadata.brief.character);
+    expect(mid.emotionalBeat).toBe("rising");
+    expect(mid.productionContract).not.toHaveProperty("noPropsReason");
+  });
+
+  it.each([
+    ["audience", JSON.stringify({ ...audience, PRIVATE_EXTRA: "不可回显" }), "additionalProperties"],
+    ["risk", JSON.stringify({ ...risk, PRIVATE_EXTRA: "不可回显" }), "additionalProperties"],
+    ["risk", JSON.stringify({ ...risk, businessConstraints: [{ constraint: "不可回显", source: "PRIVATE_EXTRA" }] }), "/businessConstraints/0"],
+    ["risk", '{"PRIVATE_EXTRA":"不可回显" ""}', "JSON 语法纠正"],
+  ] as const)("corrects %s after %s using only validator facts on the same native route", async (name, text, detail) => {
+    const f = fixture(), expected = name === "risk" ? risk : audience;
+    const raw = nativeAgent(f, name, { text }, { text: JSON.stringify(expected) });
+    const result = await f.run();
+    expect(result[name === "risk" ? "riskAssessment" : "audienceProfile"]).toEqual(expected);
+    expect(raw.sink.recordModelTrace).toHaveBeenCalledTimes(2);
+    const initial = raw.body(0).messages[1].content, correction = raw.body(1).messages[1].content;
+    expect(initial).not.toContain("上一次原生需求");
+    expect(correction).toContain(detail);
+    expect(correction.indexOf("上一次原生需求")).toBeGreaterThan(correction.indexOf(f.input._originalStoryText));
+    expect(correction).toContain("【本次数据实例格式】");
+    expect(correction).not.toMatch(/PRIVATE_EXTRA|不可回显/);
+    expect({ ...raw.body(0), messages: null }).toEqual({ ...raw.body(1), messages: null });
+  });
+
+  it.each([
+    { status: 500 }, { status: 201 }, { refusal: "拒绝" }, { id: "" }, { total: 199 }, { finish: "length" },
+  ])("does not consume an unverified provider envelope or retry it %j", async patch => {
+    const f = fixture();
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify(risk), ...patch }, { text: JSON.stringify(risk) });
+    await expect(f.run()).rejects.toThrow("REQUIREMENT_DISCOVERY_UNVERIFIED");
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects duplicate escaped keys and does not treat the final key as authoritative", async () => {
+    const f = fixture();
+    const text = '{"\\u0062usinessConstraints":["矛盾约束"],' + JSON.stringify(risk).slice(1);
+    const raw = nativeAgent(f, "risk", { text });
+    await expect(f.run()).rejects.toThrow("REQUIREMENT_DISCOVERY_UNVERIFIED");
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after one correction and retains the last validator error", async () => {
+    const f = fixture();
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify({ ...risk, extra: true }) },
+      { text: JSON.stringify({ ...risk, mitigationSuggestions: [{ suggestion: "保留", extra: true }] }) },
+      { text: JSON.stringify(risk) });
+    await expect(f.run()).rejects.toMatchObject({ details: { path: "RiskAssessor response/mitigationSuggestions/0", keyword: "type" } });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects replay of a completion identity even when the second body validates", async () => {
+    const f = fixture();
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify({ ...risk, extra: true }), id: "reused" },
+      { text: JSON.stringify(risk), id: "reused" });
+    await expect(f.run()).rejects.toThrow("REQUIREMENT_DISCOVERY_UNVERIFIED");
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not accept response data on an explicitly failed adapter result", async () => {
+    const f = fixture();
+    const reasonStructured = vi.fn(async () => ({ success: false, data: risk, error: "PRIVATE_FAILURE" }));
+    f.engine.agents.risk!.llmEngine = { reasonStructured };
+    await expect(f.run()).rejects.toThrow("REQUIREMENT_DISCOVERY_UNVERIFIED");
+    expect(reasonStructured).toHaveBeenCalledTimes(1);
+  });
+
+  it("records reversible text wrappers without changing order, punctuation, whitespace or raw receipts", async () => {
+    const f = fixture();
+    const original = {
+      ...risk,
+      businessConstraints: [{ constraint: '  原始 "要求" \n保留  ' }, "第二项", { text: "第三项" }, "第四项"],
+      mitigationSuggestions: ["第一项", { suggestion: "镜头内处理" }],
+    };
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify(original) });
+    await withRequirementContractScope(f.metadata, async () => {
+      const discovery = await f.engine.discover(f.input);
+      const accepted = discovery.riskAssessment as Row;
+      expect(accepted).toEqual({
+        ...risk,
+        businessConstraints: ['  原始 "要求" \n保留  ', "第二项", "第三项", "第四项"],
+        mitigationSuggestions: ["第一项", "镜头内处理"],
+      });
+      const list = await target._convertDiscoveryToRequirementList(discovery, f.input, f.metadata);
+      const report = () => target._renderRequirementContract("", f.metadata, list, discovery);
+      const receipt = JSON.parse(report().trim().split("\n").at(-1)!);
+      expect(receipt).toEqual({
+        schemaVersion: "workloom.portrait-risk-text/v1", originalHash: requirementHash(original),
+        riskHash: requirementHash(accepted), wrappers: [
+          { field: "businessConstraints", index: 0, key: "constraint" },
+          { field: "businessConstraints", index: 2, key: "text" },
+          { field: "mitigationSuggestions", index: 1, key: "suggestion" },
+        ],
+      });
+      const restored = structuredClone(accepted);
+      for (const { field, index, key } of receipt.wrappers) {
+        const items = restored[field] as unknown[];
+        items[index] = { [key]: items[index] };
+      }
+      expect(restored).toEqual(original);
+      accepted.businessConstraints = [];
+      expect(report).toThrow("REQUIREMENT_DISCOVERY_CHANGED");
+    });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(raw.sink.recordModelTrace).toHaveBeenCalledTimes(1);
+    expect(raw.model.getStats()).toMatchObject({ totalCalls: 1, totalFailures: 0 });
+  });
+
+  it.each([
+    { text: "" }, { constraint: "  " }, { suggestion: "不能改作约束" },
+    { text: { nested: "不展开" } }, { text: 5 }, { text: "保留", context: "不可丢" },
+  ])("preserves strict validation for ambiguous or incomplete wrappers %j", async item => {
+    const f = fixture();
+    const answer = { text: JSON.stringify({ ...risk, businessConstraints: [item] }) };
+    const raw = nativeAgent(f, "risk", answer, answer);
+    await expect(f.run()).rejects.toMatchObject({ details: { path: "RiskAssessor response/businessConstraints/0", keyword: "type" } });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["risk", "scene"] as const)("rejects a copied %s template and requests fresh content once", async name => {
+    const f = fixture();
+    const expected = name === "risk" ? risk : f.scene;
+    const copied = name === "risk" ? { ...risk, businessConstraints: ["__示例__原文给出的真实限制"] }
+      : { ...f.scene, opening: { ...f.scene.opening, purpose: "__示例__写清可见画面与本场叙事作用" } };
+    const raw = nativeAgent(f, name, { text: JSON.stringify(copied) }, { text: JSON.stringify(expected) });
+    const result = await f.run();
+    expect(result[name === "risk" ? "riskAssessment" : "sceneStructure"]).toEqual(expected);
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(raw.body(1).messages[1].content).toContain("上次响应仍有格式示例文字");
+  });
+});
+
 describe("G3 portrait native Chat JSON", () => {
   it("binds a single measured missing separator to the original UTF-8 content, risk and G3", async () => {
     const f = fixture();

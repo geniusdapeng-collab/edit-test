@@ -11,6 +11,9 @@ import { DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH, digest } f
 const day = "2026-12-13";
 const start = Date.parse(day + "T00:00:00+08:00");
 const cutoff = start + 23 * 3_600_000;
+const saturday = "2026-12-19";
+const saturdayStart = Date.parse(saturday + "T00:00:00+08:00");
+const saturdayCutoff = saturdayStart + 23 * 3_600_000;
 const maximum = 2_228_224;
 const task = "weekend-fixture";
 const clientToken = "isolated_test_only_01234567890123456789";
@@ -50,6 +53,62 @@ function fixture() {
 }
 
 describe("verified Flash weekend tariff", () => {
+  it("preserves both earlier prices, binds the admission day and enforces the same remaining cap after restart", async () => {
+    const { launch, send, clock, rows, journalPath } = fixture();
+    const approvedMicroCny = maximum * 2;
+    const peak = await launch({ approvedMicroCny, flashWeekendCst: undefined });
+    expect((await peak.post(chat("peak"))).status).toBe(200);
+    await peak.close();
+    const previous = await launch({ approvedMicroCny, port: peak.port });
+    expect((await previous.post(chat("old tariff"))).status).toBe(200);
+    const before = readFileSync(journalPath);
+    clock(saturdayStart);
+    expect((await previous.post(chat("expired process"))).status).toBe(423);
+    await previous.close();
+    await expect(launch({ approvedMicroCny, port: peak.port })).rejects.toThrow("BUDGET_FLASH_WEEKEND_INVALID");
+    const options = { approvedMicroCny, port: peak.port, flashWeekendCst: saturday };
+    const current = await launch(options);
+    expect(await current.status()).toMatchObject({ approvedMicroCny, flashWeekendCst: saturday,
+      flashWeekendCutoffAt: saturdayCutoff, remainingMicroCny: approvedMicroCny - 204 });
+    expect((await current.post(chat("saturday"))).status).toBe(200);
+    expect(readFileSync(journalPath).subarray(0, before.length)).toEqual(before);
+    expect(rows().at(-2)).toMatchObject({ type: "reserve-weekend", rate: { day: saturday, model: DEEPSEEK_MODEL },
+      claim: { maxOutputTokens: 393_216, microCny: maximum } });
+    expect(rows().at(-1)).toMatchObject({ type: "settle-weekend", usage: { microCny: 68 } });
+    await current.close();
+    const restart = await launch(options);
+    expect(await restart.status()).toMatchObject({ remainingMicroCny: approvedMicroCny - 272 });
+    expect((await restart.post(chat("saturday"))).status).toBe(409);
+    clock(saturdayCutoff);
+    expect((await restart.post(chat("too late"))).status).toBe(423);
+    await restart.close();
+    const peakRestart = await launch({ ...options, flashWeekendCst: undefined });
+    expect((await peakRestart.post(chat("insufficient at peak"))).status).toBe(429);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([saturdayStart - 1, saturdayCutoff, saturdayStart + 86_400_000, start])(
+    "rejects stale or future Saturday activation at %i", async at => {
+      const { launch, clock, send, journalPath } = fixture();
+      clock(at);
+      await expect(launch({ flashWeekendCst: saturday })).rejects.toThrow("BUDGET_FLASH_WEEKEND_INVALID");
+      expect(send).not.toHaveBeenCalled();
+      expect(existsSync(journalPath)).toBe(false);
+    });
+
+  it("keeps the full Saturday reservation on timeout and cannot issue another request", async () => {
+    const { launch, send, clock } = fixture();
+    clock(saturdayStart);
+    const server = await launch({ flashWeekendCst: saturday, approvedMicroCny: maximum });
+    send.mockImplementationOnce(async () => { clock(saturdayStart + 300_001); return receipt(); });
+    expect((await server.post(chat("unknown"))).status).toBe(502);
+    await server.close();
+    const replay = await launch({ port: server.port, flashWeekendCst: saturday, approvedMicroCny: maximum });
+    expect(await replay.status()).toMatchObject({ live: false, remainingMicroCny: 0, reserved: { microCny: maximum } });
+    expect((await replay.post(chat("blocked"))).status).toBe(423);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("preserves old bytes and unknown maximum while pricing only new requests, with explicit restart opt-in", async () => {
     const { launch, send, root, rows, journalPath, clock } = fixture();
     const legacy = await launch({ flashWeekendCst: undefined });
@@ -180,6 +239,8 @@ describe("verified Flash weekend tariff", () => {
     await server.close();
     const [header, reserve, settle] = rows();
     const changes = [
+      [{ ...reserve, rate: { ...reserve.rate, day: saturday } }, settle],
+      [{ ...reserve, at: saturdayStart }, { ...settle, at: saturdayStart }],
       [{ ...reserve, rate: { ...reserve.rate, day: "2026-12-20" } }, settle],
       [{ ...reserve, rate: { ...reserve.rate, model: "other" } }, settle],
       [{ ...reserve, at: cutoff }, settle], [{ ...reserve, at: start - 1 }, settle],

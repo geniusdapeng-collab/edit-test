@@ -71,6 +71,7 @@ import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
 import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
+import { narrativeBudgetRoute } from "./narrative-budget-route.js";
 import { selectNarrativeDraft } from "./narrative-revision-selection.js";
 import type { ApprovedSourceScope, VerifiedApprovedSourcePlan } from "./approved-source-plan.js";
 import { createDataMiningExecutor } from "./data-mining-executor.js";
@@ -978,8 +979,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
     || checkpoint.projectId !== input.projectId || heldLease !== checkpoint.lease
     || contractModelFor(runInput.metadata).id !== "happywan")) throw new Error("G6_RESUME_CONFIGURATION_CHANGED");
-  const llm = WorkloomLLMEngine.fromEnv();
-  if (!llm) {
+  const configured = WorkloomLLMEngine.fromEnv();
+  if (!configured) {
     throw new StudioWorkerError(
       "LLM_MISSING",
       "LLM 引擎未配置（需 LLM_BASE_URL/LLM_API_KEY/LLM_MODEL），拒绝启动预生产（vendor 纪律：禁止静默降级）",
@@ -988,9 +989,18 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   // v3.0 收口：注入路由配置——预生产全部 LLM 调用经 routeSmart
   // （preproduction 场景 × 降级链 × 真实计量 × model.call 事件留痕，fastModel 快速调用强制 L1）
   const forceModel = resolveVideoModel(process.env) || undefined;
-  llm.attachRouter({
+  const runId = checkpoint?.runId ?? newId("RUN");
+  let writing = !checkpoint;
+  let reviewing = 0;
+  const { providers, sink, transport } = narrativeBudgetRoute({
     providers: poolFromEnv(),
     sink: new GatewayEventSink(getGatewayPool(), scope, { id: "video-studio" }),
+  }, scope, runInput, runId, () => writing && reviewing === 0);
+  // The native review proof must see the same transport as the attached provider.
+  const llm = transport ? new WorkloomLLMEngine({ ...transport, model: configured.model }) : configured;
+  llm.attachRouter({
+    providers, sink,
+    ...(transport ? { narrativeReviewRunId: runId } : {}),
     policy: modelPolicyFor("ai-video"),
     scene: "preproduction",
     forceModel,
@@ -1032,7 +1042,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const restoreRunLogs = teeRunLogs(input.projectId, runLogKey);
 
   const entry: RunEntry = {
-    runId: checkpoint?.runId ?? newId("RUN"),
+    runId,
     projectId: input.projectId,
     workspaceId: scope.workspaceId,
     status: "running",
@@ -1173,6 +1183,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
     let status: (typeof stageEvents)[number]["status"] = "error";
     let errorClass: string | undefined;
     try {
+      if (req.gate === "G6_PROMPT" || req.gate === "G7_FINAL") writing = false;
+      reviewing++;
       const verdict = await decideGate(req);
       status = !verdict.approved ? "rejected" : gateProofs.get(req.gate)?.status === "not_applicable" ? "not_applicable" : "passed";
       return verdict;
@@ -1180,6 +1192,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       errorClass = classifyError(error instanceof Error ? error : new Error(String(error)));
       throw error;
     } finally {
+      reviewing--;
       const event = { gate:req.gate, runId:entry.runId, attempt:stageRef.attempt, startedAt, finishedAt:new Date().toISOString(),
         ms:Math.ceil(performance.now()-t0), status, ...(errorClass ? { errorClass } : {}) };
       stageEvents.push(event);
@@ -1370,6 +1383,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             ...(promptContractMode === "enforce" ? { maxFinalPromptChars: fieldSpec().lengths.hardMax } : {}),
             reviewer: semanticQualityReviewer,
             upstreamContext: {
+              ...(transport ? { runId: entry.runId } : {}),
               pipelineKind,
               intent: input.intent,
               brief: runInput.metadata?.brief ?? null,
