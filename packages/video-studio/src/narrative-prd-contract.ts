@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resolveControls, shotControlPlanSchema } from "./shot-controls.js";
 import { narrativeShotControls } from "./narrative-shot-controls.js";
 import { controlTime, masterDuration, narrativeBriefDirections, narrativeDelivery, speechBudget } from "./narrative-production-facts.js";
 import { resolveSpeechDirection } from "./speech-direction.js";
@@ -387,6 +388,10 @@ export function normalizeNarrativePrdContract(
   prd.productPositioning = positioning;
 
   const scenes = contractScenes(metadata);
+  const controls = scenes.length ? orderedControls(metadata, scenes) : undefined;
+  // Use the same inherited values and per-shot overrides as the G6 compiler.
+  // Never project a partial row onto other shots or replace the approved G3 actions.
+  const selected = controls ? resolveControls(shotControlPlanSchema.parse(metadata.shotControlPlan)).shots : undefined;
   if (scenes.length) {
     const scenePlan = isRecord(prd.scenePlan) ? prd.scenePlan : {};
     const previousScenes = list(scenePlan.scenes).filter(isRecord);
@@ -394,7 +399,6 @@ export function normalizeNarrativePrdContract(
     const orderedScenes = brief.videoModelId === "happywan" ? orderedProductionRows(previousScenes, scenes, "scenes") : null;
     const hints = brief.videoModelId === "happywan" ? orderedProductionRows(previousMapping, scenes, "shotMapping") : null;
     if (orderedScenes) changes.push("scene-sound-bound-by-id");
-    const controls = orderedControls(metadata, scenes);
     const budget = controls?.map(shot => speechBudget(shot, text(brief.platform)));
     const normalizedScenes = scenes.map((scene, index) => {
       const previous = orderedScenes?.[index] ?? previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
@@ -404,6 +408,18 @@ export function normalizeNarrativePrdContract(
       const keyElements = list(scene.keyElements).map(text).filter(Boolean);
       const props = list(scene.props).filter(isRecord);
       const actions = list(scene.actions).filter(isRecord);
+      const row = selected?.[index];
+      const visualRequirements = [...keyElements, ...actions.map(action => text(action.description)).filter(Boolean)];
+      if (row && (row.fields.camera_movement || row.fields.lighting || row.fields.depth_of_field || row.fields.composition)) {
+        const facts = ["scene", "action", "camera_movement", "composition", "depth_of_field", "lighting", "color_palette"]
+          .map(key => row.fields[key]).filter(Boolean);
+        const details = row.shotId + " 本镜指定画面 " + facts.join(" ");
+        if (visualRequirements.length >= 5) {
+          const tail = visualRequirements.splice(4);
+          visualRequirements.push([...tail, details].join("；"));
+        } else visualRequirements.push(details);
+        changes.push("controlled-visual-requirements-bound");
+      }
       return {
         ...previous,
         sceneId: text(scene.id),
@@ -420,10 +436,7 @@ export function normalizeNarrativePrdContract(
         purpose: text(scene.purpose),
         setting: keyElements.join("；"),
         keyProps: props.map((prop) => text(prop.name)).filter(Boolean),
-        visualRequirements: [
-          ...keyElements,
-          ...actions.map((action) => text(action.description)).filter(Boolean),
-        ],
+        visualRequirements,
         source: text(scene.source),
         contractProps: structuredClone(props),
         contractActions: structuredClone(actions),
@@ -490,6 +503,18 @@ export function normalizeNarrativePrdContract(
       visual.cameraLanguage = normalized;
       changes.push("unspecified-shot-capacity-removed");
     }
+  }
+  // A generated summary must not generalize one close-up to a whole sequence.
+  // A complete selected column is authoritative. With partial coverage, keep
+  // the summary for comparison and let G4 review each explicit row above.
+  if (selected?.length && selected.every(row => row.fields.camera_movement)) {
+    visual.cameraLanguage = selected.map(({ shotId, fields }) =>
+      [shotId, fields.camera_movement, fields.composition, fields.depth_of_field].filter(Boolean).join(" ")).join("；");
+    changes.push("controlled-camera-summary-bound");
+  }
+  if (selected?.length && selected.every(row => row.fields.lighting)) {
+    visual.lightingDirection = selected.map(({ shotId, fields }) => shotId + " " + fields.lighting).join("；");
+    changes.push("controlled-lighting-summary-bound");
   }
   prd.visualSpecification = visual;
 
