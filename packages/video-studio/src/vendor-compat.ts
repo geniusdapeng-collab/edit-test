@@ -533,6 +533,8 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
     };
 
     const restores: Array<() => void> = [];
+    type Observation = { report: FusionRecord; first?: unknown; progress?: () => void };
+    const observations = new AsyncLocalStorage<Observation>();
     const checkMod = vendorRequire(checkPath) as {
       FieldCheckAgent?: { prototype?: Record<string, unknown> };
       SNAKE_TO_CAMEL: Record<string, string>;
@@ -598,6 +600,7 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         const sync = scope ? portraitRepairAliases(args[0], requested) : undefined;
         const allowed = new Set(requested.map(canonical));
         const normalizedPaths = new Set<string>();
+        let acceptedText = false;
         // runAll 并行复用同一修复器。每批单独绑定接收者，保留上层审核和原生超时、截断、动作记录。
         const receiver = Object.create(this) as Record<string, unknown>;
         receiver.llm = { reason: async (...input: unknown[]) => {
@@ -633,14 +636,16 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
             log("[vendor-compat] character 修复丢失无人声明，保留原字段送审");
           }
           sync?.observeNativeFields(Object.fromEntries(accepted.values()));
+          // A valid reply can repeat the current text and yield no write action.
+          acceptedText = [...accepted.values()].some(([, value]) => typeof value === "string" && !!value.trim());
           if (!changed) return reply;
           log(`[vendor-compat] 字段修复键归一：本批保留 ${accepted.size} 项，冲突 ${conflicts.size} 项`);
           return { ...reply, content: JSON.stringify({ ...parsed.data, repaired_fields: Object.fromEntries(accepted.values()) }) };
         } };
         const result = await Reflect.apply(original, receiver, args);
-        if (sync) return sync.finish(result);
+        const checked = sync ? sync.finish(result) : result;
         // 原生可能优先写 camelCase。只同步点路径实际产生的动作，使用截断后的值，保留未修复项。
-        if (normalizedPaths.size && isPlainObject(result?.repaired) && Array.isArray(result.actions)) {
+        if (!sync && normalizedPaths.size && isPlainObject(result?.repaired) && Array.isArray(result.actions)) {
           for (const action of result.actions) {
             const field = canonical(action.fieldEn);
             if (action.method !== "llm" || !field || !normalizedPaths.has(field)) continue;
@@ -652,7 +657,10 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
             }
           }
         }
-        return result;
+        if (result?.repaired && Array.isArray(result.actions) && (acceptedText || result.actions.length)) {
+          observations.getStore()?.progress?.();
+        }
+        return checked;
       };
       restores.push(() => { batchProto._repairBatch = original; });
     }
@@ -720,7 +728,6 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
 
     const pipelineMod = vendorRequire(pipelinePath) as { FieldQualityPipeline?: { prototype?: Record<string, unknown> } };
     const pipelineProto = pipelineMod?.FieldQualityPipeline?.prototype;
-    const observations = new AsyncLocalStorage<{ report: FusionRecord; first?: unknown }>();
     const phase = vendorRequire(resolvePath(dirname(checkPath), "../production-engine/phases/phase-3-5-field-quality.js"))
       .Phase35FieldQuality.prototype as FusionRecord;
     const execute = phase.execute;
@@ -730,7 +737,18 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
       const stages = (result.stages ??= {}) as FusionRecord;
       const started = Date.now();
       const report: FusionRecord = { status: "not_run", semantic: "not_run" };
-      const observation: { report: FusionRecord; first?: unknown } = { report };
+      const observation: Observation = { report };
+      // Phase 3 disables automatic keepalive. Only real Phase 3.5 milestones
+      // refresh this engine's heartbeat, leaving stalls and deadlines visible.
+      const monitor = this.healthMonitor as { stopped?: boolean; updateHeartbeat?: (agent: string) => void } | undefined;
+      const deadline = this.globalDeadline;
+      if (typeof monitor?.updateHeartbeat === "function") {
+        observation.progress = () => {
+          if (monitor.stopped || (typeof deadline === "number" && Date.now() >= deadline)) return;
+          try { monitor.updateHeartbeat?.("ProductionEngine"); }
+          catch { log("[vendor-compat] 字段质检心跳更新失败，保留原检查结果及超时策略"); }
+        };
+      }
       stages.fieldQuality = report;
       try {
         const reply = await observations.run(observation, () => Reflect.apply(execute, this, [state]));
@@ -740,7 +758,10 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         report.status = "unverified";
         report.code = "FIELD_QUALITY_CHECK_FAILED";
         throw error;
-      } finally { report.elapsedMs = Date.now() - started; }
+      } finally {
+        delete observation.progress;
+        report.elapsedMs = Date.now() - started;
+      }
     };
     restores.push(() => { phase.execute = execute; });
     if (pipelineProto && typeof pipelineProto.run === "function") {
@@ -776,6 +797,7 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
                   throw new Error("FIELD_QUALITY_SEMANTIC_UNVERIFIED", { cause });
                 }
                 semantic = "checked";
+                observations.getStore()?.progress?.();
                 return issues;
               };
             }
@@ -807,6 +829,7 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
       pipelineProto.runAll = async function patchedRunAll(this: FusionRecord, shots: unknown[]) {
         if (!Array.isArray(shots) || !shots.length || typeof this.run !== "function") throw new Error("FIELD_QUALITY_INPUT_INVALID");
         const receiver = Object.create(this), run = this.run, observation = observations.getStore();
+        observation?.progress?.();
         let first: unknown;
         receiver.run = async (...args: unknown[]) => {
           if (first) throw first;
