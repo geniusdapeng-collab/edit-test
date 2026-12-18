@@ -91,3 +91,36 @@ describe("explicit local audio cues", () => {
     expect(normalizeNarrativePrdContract(result,data).prd.productionConstraints).toEqual(result.productionConstraints);
   });
 });
+
+describe("G4 selected visual requirements", () => {
+  const input = { ...source, visualSpecification: { cameraLanguage: "统一浅景深", lightingDirection: "逆光" } };
+  const shots = metadata.shotControlPlan.shots.map((s, i) => ({
+    ...s, camera: i === 0 ? "平视，3秒内停在树下" : "静止",
+    overrides: { depth_of_field: i === 1 ? "浅景深" : "深景深", ...(i === 2 ? { lighting: "局部反光" } : {}) },
+  }));
+  it("keeps complete columns in cut order and preserves local, inherited and original facts", () => {
+    const data = { ...metadata, shotControlPlan: { version: 1, shots, defaults: { lighting: "薄云漫射" } },
+      _workloomRequirementContract: { scenes: metadata._workloomRequirementContract.scenes.map(s => ({
+        ...s, keyElements: ["甲", "乙", "丙"], actions: [{ description: "先抬手" }, { description: "再放下" }],
+      })) } };
+    const result = normalizeNarrativePrdContract(input, data).prd;
+    expect(result.visualSpecification).toEqual({ cameraLanguage: "A1 平视，3秒内停在树下 深景深；A2 静止 浅景深；A3 静止 深景深",
+      lightingDirection: "A1 薄云漫射；A2 薄云漫射；A3 局部反光" });
+    const plan = result.scenePlan as { scenes: { visualRequirements: string[] }[] };
+    expect(plan.scenes[0]!.visualRequirements).toEqual(["甲", "乙", "丙", "先抬手", expect.stringContaining("再放下；A1 本镜指定画面")]);
+    expect(plan.scenes[0]!.visualRequirements.join("")).not.toContain("局部反光");
+    expect(plan.scenes[2]!.visualRequirements.join("")).toContain("局部反光");
+    expect(input.visualSpecification.cameraLanguage).toBe("统一浅景深");
+    const replay = normalizeNarrativePrdContract(result, data).prd;
+    expect(replay.visualSpecification).toEqual(result.visualSpecification);
+    expect(replay.scenePlan).toEqual(result.scenePlan);
+  });
+  it("never fills a missing shot from a neighbour", () => {
+    const data = { ...metadata, shotControlPlan: { version: 1, shots: [metadata.shotControlPlan.shots[0]!, ...shots.slice(1)] } };
+    const result = normalizeNarrativePrdContract(input, data).prd;
+    expect(result.visualSpecification).toEqual(input.visualSpecification);
+    const plan = result.scenePlan as { scenes: { visualRequirements: string[] }[] };
+    expect(plan.scenes[0]!.visualRequirements).toEqual([]);
+    expect(plan.scenes[1]!.visualRequirements.join("")).toContain("静止");
+  });
+});

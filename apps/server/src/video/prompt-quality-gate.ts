@@ -191,7 +191,13 @@ interface PassedSemanticReviewProof {
 
 const SEMANTIC_REVIEW_CORRECTIONS = {
   SEMANTIC_REVIEW_JSON_SYNTAX: "上一答复不是可直接解析的 JSON 对象。请仅重做下方原评审，返回一个完整、可由 JSON.parse 直接解析的 JSON 对象。",
-  SEMANTIC_REVIEW_CONTRACT_INVALID: "上一答复未满足评审契约。请仅重做下方原评审，补齐 commonSense 数组和五个唯一检查，严格使用当前镜号、允许字段和字段原文证据；按 pass 值决定是否提供 failureCode 与 repair。",
+  SEMANTIC_REVIEW_CONTRACT_INVALID: [
+    "上一答复未满足评审契约。请重新核查下方完整稿件，只返回一个 JSON 对象，逐字复制本镜 shotId。",
+    "commonSense 逐一报告所有 conflict 和 uncertain。只用 commonSenseFields 中的字段，同字段多处问题合成一项，不同字段分别列出。无问题时至少一项，选最重要的可见物件或动作，不必逐栏列举合理项。",
+    "每项 evidence 优先原样复制 commonSenseExcerpts 中本字段的相关短句。若没有合适短句，直接从同一字段 value 摘录 2 至 160 字连续原文。逐项核对，不拼接、不改标点、不加省略号。",
+    "expectation 用 6 至 220 字说明可见状态或原因。verdict 为 plausible 时省略 repair 键，conflict 或 uncertain 时须给出 4 至 220 字的修复建议。",
+    "checks 的五个问题各答一次，按本题允许的 field 摘录该字段原文。pass=false 时必须提供 failureCode 和 repair，pass=true 时省略这两个键。",
+  ].join("\n"),
 } as const;
 interface FrozenReview {
   shotId: string;
