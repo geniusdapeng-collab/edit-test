@@ -479,8 +479,11 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
         const textAccount = await accountReadiness();
         const state = store.status();
         const { live, frozen, expired, remainingMicroCny, consumed, reserved } = state;
-        sendJson(response, 200, { ready: live && remainingMicroCny !== 0 && textAccount.available,
-          textAccount, budget: { live, frozen, expired, remainingMicroCny, consumed, reserved } });
+        const requiredMicroCny = store.fullTextHoldMicroCny;
+        const shortfallMicroCny = remainingMicroCny == null ? 0 : Math.max(0, requiredMicroCny - remainingMicroCny);
+        sendJson(response, 200, { ready: live && shortfallMicroCny === 0 && textAccount.available,
+          textAccount, budget: { live, frozen, expired, remainingMicroCny, consumed, reserved,
+            fullTextWindow: { requiredMicroCny, shortfallMicroCny } } });
         return;
       }
       if (path === "/budget/status") {

@@ -4,7 +4,7 @@ import { openNarrativeCache, type NarrativeOptions } from "./provider-budget-nar
 import { INITIAL_TEXT_MICRO_CNY, readAssignment, type Assignment, type UnallocatedOptions } from "./provider-budget-unallocated.js";
 import {
   approvedReservation, ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH,
-  digest, exceededClaim, llmMicroCny, matchesSettlement, record, safeHash, safeInteger, safeTaskId, TASK_CAPS, WORKFLOW_TASK_CAPS_BY_PROFILE,
+  digest, exceededClaim, fullTextReservation, llmMicroCny, matchesSettlement, record, safeHash, safeInteger, safeTaskId, TASK_CAPS, WORKFLOW_TASK_CAPS_BY_PROFILE,
   type BudgetProfile, type BudgetScope, type Claim, type ImageProof, type Settlement, type TaskCaps,
   type WorkflowBudgetProfile, type WorkflowTaskCaps,
 } from "./provider-budget-policy.js";
@@ -890,6 +890,10 @@ export class BudgetJournal {
 
   get deadline(): number | null {
     return this.header.caps.windowMs === null ? null : this.header.at + this.header.caps.windowMs;
+  }
+  // Read-only estimate. Exact admissions still use the actual claim in reserve().
+  get fullTextHoldMicroCny(): number {
+    return costAtRate(fullTextReservation(), !!this.weekend);
   }
   get expired(): boolean {
     if (this.weekend) {
