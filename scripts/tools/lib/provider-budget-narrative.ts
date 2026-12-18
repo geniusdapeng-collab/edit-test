@@ -141,7 +141,8 @@ function checked<T>(operation: () => T): T {
 }
 
 /** Only called on the capped, serial, text-only listener, after opening its original journal. */
-export function openNarrativeCache(options: NarrativeOptions, journalPath: string, store: BudgetJournal, fixture: boolean) {
+export function openNarrativeCache(options: NarrativeOptions, journalPath: string, store: BudgetJournal, fixture: boolean,
+  requireExisting = false, expectedPrefix?: Buffer) {
   const root = journalPath + ".narrative";
   const scopeSha256 = digest(options.scope);
   const key = Buffer.from(options.key, "hex");
@@ -150,6 +151,7 @@ export function openNarrativeCache(options: NarrativeOptions, journalPath: strin
   const directory = checked(() => {
     privateDir(dirname(journalPath));
     const fresh = !lstatSync(root, { throwIfNoEntry: false });
+    check(!fresh || !requireExisting, INVALID, 503);
     if (fresh) mkdirSync(root, { mode: 0o700 });
     return { fresh, identity: privateDir(root) };
   });
@@ -158,6 +160,7 @@ export function openNarrativeCache(options: NarrativeOptions, journalPath: strin
     return readPrivate(journalPath, 512 * 1024);
   };
   const initial = checked(wal);
+  if (expectedPrefix) check(initial.equals(expectedPrefix), INVALID, 503);
   const binding = JSON.stringify(["workloom.narrative-response/v1", fixture, scopeSha256, directory.identity,
     digest(initial.subarray(0, initial.indexOf(10) + 1))]);
   let expected = initial;
