@@ -537,6 +537,8 @@ export class WorkloomLLMEngine {
     if (reviewRunId !== undefined) {
       if (!/^RUN-[a-f0-9]{8}$/.test(reviewRunId)) throw new Error("NARRATIVE_REVIEW_RUN_INVALID");
       if (isRiskResponsesJsonSchema(opts.responsesJsonSchema)
+        || (opts.systemPrompt?.startsWith("你是 AI 视频生成提示词的质量审核专家")
+          && prompt.startsWith("请对以下镜头提示词进行语义一致性检查：\n\n"))
         || prompt.startsWith("你是一位资深的电影剪辑师和剧本医生。审查整个视频")
         || prompt.startsWith("你是一位既懂 AI 视频生成模型能力边界、又懂影视制作的技术制片人。")) {
         prompt += "\n本次独立评审的运行标识为 " + reviewRunId + "，仅供核对本轮素材，不写入输出。";

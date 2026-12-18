@@ -109,6 +109,8 @@ describe("measured native portrait design", () => {
     const audio = f.prompts.filter(p => p.includes("## 镜头场景"));
     expect(audio).toHaveLength(1);
     const text = audio[0]!;
+    expect(text.startsWith("你是一位专业的声音设计师，精通影视声音设计和视听融合理论。\n")).toBe(true);
+    expect(text).toContain("保留原标注的秒数");
     expect(text).toContain("仅在 shots 中依次写 2 项");
     expect(text).not.toMatch(/蝉鸣|号子|60秒短片|SC01|low\/medium\/high/);
     expect(text).toContain("水滴落入池塘");
