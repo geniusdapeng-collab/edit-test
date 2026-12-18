@@ -47,12 +47,14 @@ export function constrainSceneControls(schema: RequirementRecord, shots: Control
 }
 
 export function sceneControlInstructions(shots: ControlShot[]): string {
-  const slots = shots.map(({ shotId, duration, cast, subject, scene, action, line, speech }, i) => ({
+  const slots = shots.map(({ shotId, duration, cast, subject, scene, action, line, speech, purpose, sound, voice }, i) => ({
     slot: i === 0 ? "opening" : i === shots.length - 1 ? "ending" : "scenes[" + (i - 1) + "]",
-    shotId, duration, cast, subject, scene, action, line, speech,
+    shotId, duration, cast, subject, scene, action, line, speech, purpose, sound, voice,
   }));
   return "逐镜精控已指定 " + shots.length + " 镜。按下列顺序一镜一个节点，逐项保留镜长、主体、场景、动作和原句。"
     + "cast 为 false 的场景不安排人物入画。按原有授权与台词来源执行，不新增人物、对白或旁白。"
+    + "按每镜 purpose 和 sound 确定声源、先后和留白。全片环境声只在对应镜头出现，不能自动逐镜铺满。"
+    + "voiceover 为镜外旁白，人物不对口型。空镜的画外音只标旁白，不在人物或动作栏添加说话人。"
     + "只输出场景 schema 内的字段，slot 与 shotId 为定位信息。不得拆镜、合镜、调序或重新分配时长。\n"
     + JSON.stringify(slots) + "\n";
 }
