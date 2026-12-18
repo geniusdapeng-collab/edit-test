@@ -497,6 +497,12 @@ export function installRequirementContractBridge(
       check(scope); bindReceiver(scope, this);
       const cast = scopeCast(scope);
       const portrait = portraitDiscoveryContext(scope, cast, input);
+      // Capture this independently of the frozen silent branch. An unpinned
+      // portrait, a generic narrative or a different cast cannot opt in.
+      const portraitRiskFormat = portrait ? process.env.WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT : undefined;
+      if (portraitRiskFormat !== undefined && portraitRiskFormat !== "json_schema") {
+        requirementAuthorityFailure("REQUIREMENT_VENDOR_UNAVAILABLE", "本次真人叙事风险评估只支持显式原生 JSON Schema 或不配置");
+      }
       const controls = !scope.authority ? narrativeShotControls(scope.metadata) : undefined;
       if (controls && Number(requirementRecord(input, "本次精控上游输入").duration_sec)
         !== controls.reduce((sum, shot) => sum + shot.duration, 0)) {
@@ -568,7 +574,7 @@ export function installRequirementContractBridge(
             requireActiveScope();
             finalFailure = undefined;
             const techniqueReference = name === "reference" && (techniqueOnly || !!portrait);
-            const riskSchema = name === "risk" && scope.riskResponsesSchema
+            const riskSchema = name === "risk" && (scope.riskResponsesSchema || portraitRiskFormat === "json_schema")
               ? guard(scope, () => verifiedNativeRiskSchema(schema)) : undefined;
             const effectiveSchema = riskSchema ?? (techniqueReference ? techniqueReferenceSchema(schema)
               : portrait && name === "risk" ? verifiedNativeRiskSchema(schema) : schema);
@@ -582,7 +588,7 @@ export function installRequirementContractBridge(
             let currentRiskData: { body: RequirementRecord; sha256: string } | undefined;
             let riskBasePrompt: string | undefined;
             let portraitResponse: LLMReasonResult | undefined;
-            const portraitChat = portrait && this.llmEngine instanceof WorkloomLLMEngine ? this.llmEngine : undefined;
+            const portraitChat = portrait && !riskSchema && this.llmEngine instanceof WorkloomLLMEngine ? this.llmEngine : undefined;
             if (portrait && !riskSchema) {
               // The native engine appends the entire story after the agent's
               // instructions. Keep the story intact and close the data block
@@ -635,7 +641,13 @@ export function installRequirementContractBridge(
                     || (slot.previous && !nativeRiskResponseRouteCurrent(slot.previous))) {
                     throw unverified("原生风险响应调用作用域、窗口或同路由校正证据失效");
                   }
-                  const result = await Reflect.apply(reason, model, [prompt, nativeSchema, {
+                  if (typeof prompt !== "string") throw unverified("原生风险输入不是文本");
+                  // The vendor appends the story after _buildPrompt. Close the data
+                  // block here and append only sanitized validation facts on retry.
+                  const completePrompt = portrait
+                    ? prompt + portraitDiscoveryOutput("risk", Object.keys(requirementRecord(riskSchema.properties, "风险字段")), attemptFeedback)
+                    : prompt;
+                  const result = await Reflect.apply(reason, model, [completePrompt, nativeSchema, {
                     ...requirementRecord(options, "RiskAssessor 原生选项"), responsesJsonSchema: riskResponsesJsonSchema,
                   }]) as LLMReasonResult;
                   requireActiveScope();
