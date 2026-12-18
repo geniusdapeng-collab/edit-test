@@ -952,7 +952,11 @@ describe("actual native private RiskAssessor bounded retry feedback", () => {
       const compacted = requirementRecord(overflowResult.riskAssessment, "compacted risk")[key] as unknown[];
       expect(compacted).toHaveLength(maximum);
       if (key === "technicalRisks") {
-        expect(compacted.at(-1)).toMatchObject({ risk: `PRIVATE-RESPONSE-RISK-${maximum - 1}` });
+        const rows = compacted.map(item => requirementRecord(item, "compacted risk item"));
+        expect(rows.every(item => item.level === "high" && item.impact === "PRIVATE-RESPONSE-IMPACT")).toBe(true);
+        expect(rows.flatMap(item => String(item.risk).split("；"))).toEqual(
+          Array.from({ length: maximum + 1 }, (_, i) => `PRIVATE-RESPONSE-RISK-${i}`),
+        );
       } else {
         expect(String(compacted.at(-1))).toContain(`PRIVATE-RESPONSE-TEXT-${maximum}`);
       }

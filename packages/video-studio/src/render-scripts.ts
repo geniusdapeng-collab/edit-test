@@ -30,33 +30,25 @@ export interface RenderScript {
   version: number;
   markdown: string;
   charCount: number;
+  /** Historical API: compares the input prompt only to the hard limit. */
   withinSpec: boolean;
+  lengths: { prompt: number; markdown: number; hardMax: number; refinedMin: number; legacyRefined: boolean };
 }
 
-interface PromptLengthSpec {
-  HARD_MAX?: number;
-  hardMax?: number;
-  IDEAL_MIN?: number;
-  idealMin?: number;
-  IDEAL_MAX?: number;
-  idealMax?: number;
-  [key: string]: unknown;
-}
-
-/** 从 vendor 读取 Prompt 长度口径（唯一真源：config/prompt-length.js） */
-export function loadPromptLengthSpec(): { hardMax: number; idealMin: number; idealMax: number } {
+/** 仅用于旧脚本的字符快照，不授予生成资格。 */
+export function loadPromptLengthSpec() {
   const require = createRequire(import.meta.url);
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const spec = require(path.resolve(
+  const config = require(path.resolve(
     here,
     "../../../vendor/supermickey/hyperreality-system/config/prompt-length.js"
-  )) as PromptLengthSpec;
-  // vendor 导出键名以实际文件为准，这里做宽容映射
-  const nums = Object.values(spec).filter((v): v is number => typeof v === "number");
-  const hardMax = spec.HARD_MAX ?? spec.hardMax ?? Math.max(...nums, 3000);
-  const idealMin = spec.IDEAL_MIN ?? spec.idealMin ?? 2470;
-  const idealMax = spec.IDEAL_MAX ?? spec.idealMax ?? hardMax;
-  return { hardMax, idealMin, idealMax };
+  )) as Record<"HARD_MAX" | "TARGET_MIN" | "TARGET_MAX" | "REFINED_MIN", number>;
+  const { HARD_MAX: hardMax, TARGET_MIN: idealMin, TARGET_MAX: idealMax, REFINED_MIN: refinedMin } = config;
+  if (![refinedMin, idealMin, idealMax, hardMax].every(n => Number.isSafeInteger(n) && n > 0)
+    || !(refinedMin <= idealMin && idealMin <= idealMax && idealMax <= hardMax)) {
+    throw new Error("PROMPT_LENGTH_CONFIG_INVALID");
+  }
+  return { hardMax, idealMin, idealMax, refinedMin };
 }
 
 /** 把单个镜头的提示词包渲染成 MD 脚本正文 */
@@ -96,12 +88,15 @@ export function buildRenderScript(
   const markdown = buildRenderScriptMarkdown(shot);
   const spec = loadPromptLengthSpec();
   const charCount = shot.promptText.length;
+  const legacyCount = shot.promptText.replace(/^\s*\d{1,2}\.\s*(?=【)/gm, "").length;
   return {
     projectId,
     shotId: shot.shotId,
     version,
     markdown,
     charCount,
-    withinSpec: charCount <= spec.hardMax
+    withinSpec: charCount <= spec.hardMax,
+    lengths: { prompt: charCount, markdown: markdown.length, hardMax: spec.hardMax, refinedMin: spec.refinedMin,
+      legacyRefined: legacyCount >= spec.refinedMin && legacyCount <= spec.hardMax }
   };
 }

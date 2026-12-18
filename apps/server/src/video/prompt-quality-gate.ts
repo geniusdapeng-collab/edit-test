@@ -1,3 +1,5 @@
+import { legacyPromptOrder, shotOrderError, contractFileNames } from "./g6-contract-order.js";
+export { legacyPromptOrder } from "./g6-contract-order.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -324,12 +326,14 @@ export interface PromptQualityEvidence {
   mode: PromptQualityResult["mode"];
   status: PromptQualityResult["status"];
   contracts: Array<{ shotId: string; path: string; sha256: string; contract: PromptContract }>;
+  orderedShotIds?: string[];
   semanticReportPath: string;
   decisionPath: string;
   repairPlanPath?: string;
   repairAttemptPath?: string;
   sha256: {
     contracts: string;
+    order?: string;
     semanticReport: string;
     decision: string;
     repairPlan?: string;
@@ -1098,8 +1102,10 @@ function finalPromptOverflow(contract: PromptContract, limit: number | undefined
 }
 
 function finalLengthEditableFields(contract: PromptContract, source: Record<string, unknown>, length: FinalPromptLength,
-  upstream?: Record<string, unknown>): string[] {
+  upstream?: Record<string, unknown>, required?: PromptCompileOptions["requiredControls"]): string[] {
   const candidates = contract.bindings.flatMap(binding => {
+    // The capacity calculation must not count bytes that G4 forbids changing.
+    if (required && Object.hasOwn(required, binding.field)) return [];
     const span = binding.promptSpan;
     if (!span || binding.channels.length !== 1 || binding.channels[0] !== "prompt") return [];
     const value = fieldValueFromSource(source, binding.field);
@@ -1229,8 +1235,12 @@ export interface PromptContractSummary {
   requestSha256: string;
 }
 
+// Keep the serialized legacy manifest stable. A direct in-process caller can
+// still check the source sequence before the summary is archived and reloaded.
+const summaryOrders = new WeakMap<readonly PromptContractSummary[], readonly string[]>();
+
 export function promptContractSummary(contracts: readonly PromptContract[]): PromptContractSummary[] {
-  return contracts.map((contract) => ({
+  const summary = contracts.map((contract) => ({
     shotId: contract.shotId,
     fieldSchema: contract.fieldSchema,
     fieldCount: contract.fieldCount,
@@ -1238,6 +1248,8 @@ export function promptContractSummary(contracts: readonly PromptContract[]): Pro
     promptSha256: contract.promptSha256,
     requestSha256: contract.requestSha256,
   })).sort((left, right) => left.shotId.localeCompare(right.shotId));
+  summaryOrders.set(summary, contracts.map(contract => contract.shotId));
+  return summary;
 }
 
 export function compilePromptPackage(input: Pick<EvaluatePromptQualityInput, "shots">): CompiledPromptShot[] {
@@ -1251,6 +1263,7 @@ export function compilePromptPackage(input: Pick<EvaluatePromptQualityInput, "sh
 export function verifyCurrentPromptContracts(
   input: Pick<EvaluatePromptQualityInput, "shots" | "maxFinalPromptChars">,
   expected: readonly PromptContractSummary[],
+  approvedOrder: readonly string[] | undefined = summaryOrders.get(expected),
 ): { valid: boolean; reasons: string[]; contracts: PromptContract[] } {
   const limit = checkedFinalPromptLimit(input.maxFinalPromptChars);
   const compiled = compilePromptPackage(input);
@@ -1259,7 +1272,21 @@ export function verifyCurrentPromptContracts(
     ...(finalPromptOverflow(item.contract, limit) ? [`${item.contract.shotId}:${FINAL_PROMPT_LENGTH_CODE}:stage`] : []),
   ]);
   const current = promptContractSummary(compiled.map((item) => item.contract));
-  const expectedById = new Map(expected.map((item) => [item.shotId, item]));
+  const currentOrder = compiled.map(item => item.contract.shotId);
+  const invalidCurrent = shotOrderError(currentOrder);
+  if (invalidCurrent) reasons.push(invalidCurrent);
+  if (input.shots.some(({ source }) => source.shotId !== undefined && source.shot_id !== undefined
+    && source.shotId !== source.shot_id)) reasons.push("SHOT_ID_CONFLICT");
+  const expectedIds = expected.map(item => item?.shotId);
+  const invalidExpected = shotOrderError(expectedIds);
+  if (invalidExpected) reasons.push("G6_" + invalidExpected);
+  const expectedById = new Map(expected.map((item) => [item?.shotId, item]));
+  const order = approvedOrder ?? (expectedIds.length === 1 ? expectedIds : undefined);
+  if (!order || shotOrderError(order) || order.length !== expected.length || order.some(id => !expectedById.has(id))) {
+    reasons.push("G6_ORDER_UNVERIFIED");
+  } else if (order.length !== currentOrder.length || currentOrder.some((id, index) => order[index] !== id)) {
+    reasons.push("SHOT_ORDER_DRIFT");
+  }
   if (current.length !== expected.length) reasons.push("SHOT_COUNT_MISMATCH");
   for (const contract of current) {
     const prior = expectedById.get(contract.shotId);
@@ -1300,6 +1327,7 @@ async function reviewWithTechnicalRetry(
       lastError = parsed.errors.join(",");
     } catch (error) {
       lastError = errorText(error);
+      if (unverifiedReceipt(lastError)) return { errors: [lastError], retries: attempt };
     }
   }
   return { errors: [lastError || "SEMANTIC_REVIEW_INVALID"], retries: 1, review: undefined };
@@ -1383,7 +1411,7 @@ function reviewDependencies(input: EvaluatePromptQualityInput, contract: PromptC
   });
 }
 
-const trustedReviews = new WeakMap<VerifiedPromptReview, ReadonlyMap<string, FrozenReview>>();
+const trustedReviews = new WeakMap<VerifiedPromptReview, { order: readonly string[]; items: ReadonlyMap<string, FrozenReview> }>();
 export type VerifiedPromptReview = Readonly<{ previousDecision: string }>;
 
 function unverifiedReceipt(code: string): boolean {
@@ -1421,6 +1449,11 @@ export function bindPriorPromptReview(gate: Record<string, unknown>, runId: stri
       || o.findingCodes.some(unverifiedReceipt)) || data.reports.some(report => report.errors.some(unverifiedReceipt))) {
     throw new Error("G6_PRIOR_RECONCILE");
   }
+  const order = legacyPromptOrder(gate);
+  if (!order?.length || order.length !== data.shotOutcomes.length || order.some((id, index) => data.shotOutcomes[index]?.shotId !== id)
+    || new Set(data.reports.map(report => report.shotId)).size !== data.reports.length) {
+    throw new Error("G6_PRIOR_ORDER");
+  }
   const items = new Map<string, FrozenReview>();
   for (const report of data.reports) {
     const f = report.frozenReview;
@@ -1440,13 +1473,13 @@ export function bindPriorPromptReview(gate: Record<string, unknown>, runId: stri
     items.set(f.shotId, f);
   }
   const key = Object.freeze({ previousDecision: q.decisionId });
-  trustedReviews.set(key, items);
+  trustedReviews.set(key, { order, items });
   return key;
 }
 
 async function reusePassed(input: EvaluatePromptQualityInput, context: SemanticReviewContext, reviewer: SemanticQualityReviewer,
   deps: string | undefined) {
-  const frozen = input.previousReview && trustedReviews.get(input.previousReview)?.get(context.contract.shotId);
+  const frozen = input.previousReview && trustedReviews.get(input.previousReview)?.items.get(context.contract.shotId);
   const native = frozen && proofReviewer(reviewer);
   if (!native || !frozen || !deps || deps !== frozen.dependenciesSha256 || reviewer.model !== frozen.modelId
     || frozen.policyVersion !== TEXT_PRIMARY_POLICY_VERSION || frozen.registryVersion !== TEXT_PRIMARY_REGISTRY_VERSION) return;
@@ -1467,6 +1500,8 @@ async function evaluateCompiledShots(
     allowReviewedTimeline?: boolean; allowReviewedCharacterConstraint?: boolean; allowReviewedConsistency?: boolean }>,
   proofPass?: { phase: "capture" | "reuse"; byShot: Map<string, PassedSemanticReviewProof> },
   allowLengthRepair = false,
+  excluded: ReadonlySet<string> = new Set(),
+  repaired?: ReadonlySet<string>,
 ): Promise<{
   compiled: Array<{ shotId: string; source: Record<string, unknown>; compiled: CompiledPromptShot; executionFindings: SemanticQualityCheck[] }>;
   reports: PromptQualityResult["semanticReports"];
@@ -1482,6 +1517,7 @@ async function evaluateCompiledShots(
       shotId: String(shot.shotId ?? ""),
       source: { ...source, fields: normalizedFields },
       compiled: result,
+      requiredControls: compile.requiredControls,
       executionFindings: [] as SemanticQualityCheck[],
       expectedRequestSha256,
       allowReviewedTimeline,
@@ -1503,7 +1539,7 @@ async function evaluateCompiledShots(
     const length = finalPromptOverflow(item.compiled.contract, input.maxFinalPromptChars);
     if (!length) continue;
     const repairable = allowLengthRepair && !deterministicShotIds.has(item.shotId) && reviewer?.repair
-      && finalLengthEditableFields(item.compiled.contract, item.source, length, input.upstreamContext).length > 0;
+      && finalLengthEditableFields(item.compiled.contract, item.source, length, input.upstreamContext, item.requiredControls).length > 0;
     findings.push({ code: FINAL_PROMPT_LENGTH_CODE, field: null, shotId: item.shotId, blocking: true,
       detail: `完整提示词 ${length.actualChars} 字符超过最终原生上限 ${length.maxFinalPromptChars}（UTF-16）`,
       repairClass: repairable ? "semantic" : "deterministic" });
@@ -1512,30 +1548,37 @@ async function evaluateCompiledShots(
   // Run on the actual compiled fields before and after any scoped repair.
   // Repetition in a draft, consistency lock or review cannot authorize a trait.
   const continuity = inspectContinuity(compiled.map(x => x.source), input.upstreamContext?.brief);
+  // Failed, unpatched shots remain in the sequence. Do not send them for a
+  // second review or replace their original failure with a partial result.
+  // A newly broken patch cannot qualify. Keep unaffected first-pass reports
+  // as diagnostics and avoid new calls solely due to its invalid context.
+  const failedRepair = repaired && [...repaired].some(id => deterministicShotIds.has(id));
+  const active = compiled.filter(item => !excluded.has(item.shotId) && (!failedRepair || repaired!.has(item.shotId)));
+  const result = { compiled: active, reports, findings };
+  const ordinals = new Map(compiled.map((item, index) => [item.shotId, index]));
   const adjacentSubjects = (item: (typeof compiled)[number]) => {
-    const i = compiled.indexOf(item);
+    const i = ordinals.get(item.shotId)!;
     const neighbor = (offset: number) => {
       const other = compiled[i + offset];
       if (!other) return null;
       const fields = other.source.fields;
-      return { shotId: other.shotId, consistency: fields.consistency, action: fields.action, lighting: fields.lighting };
+      return { shotId: other.shotId,
+        ...(excluded.has(other.shotId) || deterministicShotIds.has(other.shotId) ? { unavailable: true } : {}),
+        consistency: fields.consistency, action: fields.action, lighting: fields.lighting };
     };
     return { previous: neighbor(-1), next: neighbor(1) };
   };
-  const reviewable = compiled.filter(item => !deterministicShotIds.has(item.shotId));
-  if (reviewable.length === 0) return { compiled, reports, findings };
+  const reviewable = active.filter(item => !deterministicShotIds.has(item.shotId));
+  if (reviewable.length === 0) return result;
   if (!reviewer) {
     for (const item of reviewable) {
       reports.push({ shotId: item.shotId, checks: [], commonSense: [], valid: false, errors: ["SEMANTIC_REVIEWER_UNAVAILABLE"], technicalRetry: 0 });
       findings.push({ code: "SEMANTIC_REVIEWER_UNAVAILABLE", field: null, shotId: item.shotId, detail: "无可用语义评审器", blocking: true, repairClass: "no_repair" });
     }
-    return { compiled, reports, findings };
+    return result;
   }
-  // Proofs are one-per-shot. Keep the existing evaluator for ambiguous shot identities.
-  const proofs = proofPass && compiled.every((item) => item.shotId)
-    && new Set(compiled.map((item) => item.shotId)).size === compiled.length ? proofPass : undefined;
-  for (const item of compiled) {
-    if (deterministicShotIds.has(item.shotId)) continue;
+  const proofs = proofPass;
+  for (const item of reviewable) {
     const context: SemanticReviewContext = {
       projectId: input.projectId,
       runId: input.runId,
@@ -1626,18 +1669,42 @@ async function evaluateCompiledShots(
       && finding.code === check.failureCode && finding.field === check.field)) {
       findings.push(semanticFinding(item.source, item.compiled.contract, check));
     }
+    // Keep the original diagnosis and evidence. A failed G4-bound field
+    // requires a new upstream decision, even if another field is writable.
+    // Exclude just this shot before constructing any repair plan.
+    if (item.requiredControls) {
+      const required = item.requiredControls;
+      const blocked = new Set(findings.flatMap(finding =>
+        finding.shotId === item.shotId && finding.repairClass === "semantic" && finding.field && Object.hasOwn(required, finding.field)
+          ? [finding.field] : []));
+      for (const field of blocked) findings.push({
+        code: "CONTROL_FIELD_LOCKED", field, shotId: item.shotId, blocking: true,
+        detail: "该字段已由 G4 确定。请回到分镜方案处理冲突并重新审核。", repairClass: "deterministic",
+      });
+    }
   }
-  return { compiled, reports, findings };
+  return result;
 }
 
 export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): Promise<PromptQualityResult> {
+  const ids = value.shots.map(({ source }) => source.shotId);
+  const invalid = shotOrderError(ids);
+  if (invalid) throw new Error("G6_" + invalid);
+  if (value.shots.some(({ source }) => source.shot_id !== undefined && source.shotId !== source.shot_id)) {
+    throw new Error("G6_SHOT_ID_CONFLICT");
+  }
+  const prior = value.previousReview && trustedReviews.get(value.previousReview);
+  if (prior && (prior.order.length !== ids.length || ids.some((id, index) => id !== prior.order[index]))) {
+    throw new Error("G6_PRIOR_ORDER_DRIFT");
+  }
   const limit = checkedFinalPromptLimit(value.maxFinalPromptChars);
   const baselineRepairs: NonNullable<PromptQualityResult["baselineRepairs"]> = [];
   // A generated, unsupported surface assertion is not a licence to rewrite a
   // technical channel. Use the same source-aware projection as the native writer.
   // The resulting draft must still pass compile, full review, G7 and asset checks.
-  const shots = value.mode === "enforce" && limit && value.reviewer ? value.shots.map(item => {
+  const shots: EvaluatePromptQualityInput["shots"] = value.mode === "enforce" && limit && value.reviewer ? value.shots.map(item => {
     const { source, compile } = item;
+    if (compile.requiredControls?.baseline !== undefined) return item;
     const baseline = fieldValueFromSource(source, "baseline");
     if (typeof baseline !== "string") return item;
     const claims = materialClaims({ baseline }, value.upstreamContext?.brief);
@@ -1697,6 +1764,7 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
 
   const repairableSemanticFindings = semanticFindings.filter(finding => !blockedShotIds.has(finding.shotId));
   if (input.mode === "enforce" && repairableSemanticFindings.length > 0) {
+    const protectedFields = new Map(input.shots.map(row => [row.source.shotId, row.compile.requiredControls]));
     const repairs = [...new Set(repairableSemanticFindings.map(finding => finding.shotId))].map(shotId => {
       const firstShot = first.compiled.find(item => item.shotId === shotId)!;
       const finalPromptLength = finalPromptOverflow(firstShot.compiled.contract, input.maxFinalPromptChars);
@@ -1704,11 +1772,13 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
         .flatMap(finding => finding.field ? [finding.field] : []))];
       const semanticFields = finalPromptLength ? diagnosed.filter(field => FINAL_COMBINED_SEMANTIC_FIELDS.has(field)
         || (field === "transition" && hasCurrentG4Shot(input.upstreamContext, shotId))) : diagnosed;
-      const fields = finalPromptLength ? [...new Set([
-        ...finalLengthEditableFields(firstShot.compiled.contract, firstShot.source, finalPromptLength, input.upstreamContext), ...semanticFields,
+      const required = protectedFields.get(shotId);
+      const candidates = finalPromptLength ? [...new Set([
+        ...finalLengthEditableFields(firstShot.compiled.contract, firstShot.source, finalPromptLength, input.upstreamContext, required), ...semanticFields,
       ])] : diagnosed;
+      const fields = required ? candidates.filter(key => !Object.hasOwn(required, key)) : candidates;
       const fieldBudget = promptFieldBudget(firstShot.compiled.contract, firstShot.source, fields, semanticFields, input.maxFinalPromptChars);
-      return { firstShot, fields, semanticFields, finalPromptLength, fieldBudget, allDiagnosesWritable: semanticFields.length === diagnosed.length };
+      return { firstShot, fields, semanticFields, finalPromptLength, fieldBudget, allDiagnosesWritable: semanticFields.length === diagnosed.length && diagnosed.every(key => fields.includes(key)) };
     });
     const allowedFields = [...new Set(repairs.flatMap(repair => repair.fields))];
     const decision = makeDecision({
@@ -1871,18 +1941,10 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
     const beforeFields = sha256Json(firstContracts.map((contract) => ({ shotId: contract.shotId, sha256: contract.fieldsSha256 })));
     const beforePrompt = sha256Json(firstContracts.map((contract) => ({ shotId: contract.shotId, sha256: contract.promptSha256 })));
     if (patchedSources.size > 0) {
-      const initialFailureIds = new Set(first.findings.map(finding => finding.shotId));
-      const revalidationSources = input.shots
-        .map(item => {
-          const shotId = String((item.source as Record<string, unknown>).shotId);
-          return patchedSources.get(shotId) ?? item;
-        })
-        .filter(item => {
-          const shotId = String((item.source as Record<string, unknown>).shotId);
-          return patchedSources.has(shotId) || !initialFailureIds.has(shotId);
-        });
+      const excluded = new Set(first.findings.map(finding => finding.shotId).filter(id => !patchedSources.has(id)));
+      const revalidationSources = input.shots.map(item => patchedSources.get(String(item.source.shotId)) ?? item);
       const second = await evaluateCompiledShots(input, reviewer, revalidationSources,
-        proofs && { phase: "reuse", byShot: proofs });
+        proofs && { phase: "reuse", byShot: proofs }, false, excluded, new Set(patchedSources.keys()));
       const secondCompiled = new Map(second.compiled.map(item => [item.shotId, item]));
       const secondReports = new Map(second.reports.map(report => [report.shotId, report]));
       const secondFindings = new Map(second.compiled.map(item => [
@@ -2012,11 +2074,11 @@ export async function evaluatePromptPackage(value: EvaluatePromptQualityInput): 
   };
 }
 
-function safeShotFileName(shotId: string): string {
-  return shotId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "shot";
-}
-
 export function writePromptQualityEvidence(directory: string, result: PromptQualityResult): PromptQualityEvidence {
+  const orderedShotIds = result.shotContracts.map(item => item.shotId);
+  const invalid = shotOrderError(orderedShotIds);
+  if (invalid) throw new Error("G6_" + invalid);
+  if (result.shotContracts.some(item => item.contract.shotId !== item.shotId)) throw new Error("G6_SHOT_ID_CONFLICT");
   mkdirSync(directory, { recursive: true });
   const write = (name: string, value: unknown): { path: string; sha256: string } => {
     const file = path.join(directory, name);
@@ -2025,7 +2087,7 @@ export function writePromptQualityEvidence(directory: string, result: PromptQual
     return { path: file, sha256: digest(body) };
   };
   const contracts = result.shotContracts.map((item) => {
-    const file = write(`prompt-contract-${safeShotFileName(item.shotId)}.json`, item.contract);
+    const file = write(contractFileNames(item.shotId)[0]!, item.contract);
     return { shotId: item.shotId, ...file, contract: item.contract };
   });
   const semantic = write("semantic-quality-report.json", {
@@ -2047,11 +2109,13 @@ export function writePromptQualityEvidence(directory: string, result: PromptQual
     mode: result.mode,
     status: result.status,
     contracts,
+    orderedShotIds,
     semanticReportPath: semantic.path,
     decisionPath: decision.path,
     ...(repairPlan ? { repairPlanPath: repairPlan.path } : {}),
     ...(repairAttempt ? { repairAttemptPath: repairAttempt.path } : {}),
     sha256: {
+      order: sha256Json(orderedShotIds),
       contracts: sha256Json(contracts.map((item) => ({ shotId: item.shotId, sha256: item.sha256 }))),
       semanticReport: semantic.sha256,
       decision: decision.sha256,

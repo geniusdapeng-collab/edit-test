@@ -1,4 +1,5 @@
 /** Native Film continuation for the existing Studio workflow receipt. */
+import { assertControlHandoff, inspectControlMedia } from "./control-review.mjs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
@@ -165,9 +166,10 @@ export function verifyStudioHandoff({ archive, production, studio, studioRoot, r
     && Array.isArray(shotlist.characters) && casting.characters.length === shotlist.characters.length
     && casting.characters.every((character, index) => safeId(character.id) && character.id === shotlist.characters[index]?.id),
   "SYSTEM_CAST_SOURCE_INVALID");
+  const controls = assertControlHandoff(shotlist);
   const hasDialogue = shotlist.shots.some(shot => Array.isArray(shot.dialogue)
     && shot.dialogue.some(line => String(line?.text ?? "").trim()));
-  return { bytes, hasDialogue, shotDurations: shotlist.shots.map((shot) => shot.duration), platform: metadata.platform, aspect: shotlist.aspect ?? metadata.platformSelection?.aspectRatio,
+  return { bytes, hasDialogue, ...(controls ? { controlled: true } : {}), shotDurations: shotlist.shots.map((shot) => shot.duration), platform: metadata.platform, aspect: shotlist.aspect ?? metadata.platformSelection?.aspectRatio,
     brief: metadata.brief ?? {}, usePortraitRefs: casting.mode === "builtin" || casting.mode === "mixed", source: { runId: studio.runId, attempt: stage.attempt, stageRunId: production.sourceStageRunId,
       outputSha256: stage.outputSha256, promptsSha256: production.promptsSha256, shotlistSha256: output.cliShotlistSha256, durationSeconds: total, ...adoptedSource } };
 }
@@ -201,6 +203,7 @@ function filmOptions(handoff, { local }) {
   return {
     profile, resolution, aspect, withBgm, frameRate: profile.frameRate ?? 30, durationToleranceFrames: profile.durationToleranceFrames ?? null,
     options: ["--stages", stages.join(","), "--aspect", aspect, "--resolution", resolution,
+      ...(handoff.controlled ? ["--xfade", "0", "--review-cuts"] : []),
       ...(profile.frameRate ? ["--fps", String(profile.frameRate)] : []),
       ...(subtitleMode !== "none" ? ["--subtitle-mode", subtitleMode] : []),
       ...(persistent ? ["--subtitle-persistent-text", persistent] : []),
@@ -322,7 +325,7 @@ function frozenProfile(job, journal) {
   const profile = normalizePrdProductionProfile({ brief: sheet.metadata.brief });
   requireMatch(profile.targetDuration === journal.targetDuration && (profile.frameRate ?? 30) === journal.frameRate
     && (profile.durationToleranceFrames ?? null) === journal.durationToleranceFrames, "DELIVERY_SOURCE_CHANGED");
-  return profile;
+  return { profile, sheet };
 }
 
 async function inspect(journal, { root, env, logFile, job, delivery, quality, serviceProof }) {
@@ -353,7 +356,7 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality, se
       && [...shots].every(([id, clip], index) => pinned[index]?.id === id && pinned[index].sha256 === clip.sha256),
     "DELIVERY_SERVICE_SOURCES_CHANGED");
   }
-  const profile = frozenProfile(job, journal);
+  const { profile, sheet } = frozenProfile(job, journal);
   const duration = report.report?.assets?.find((asset) => asset.id === "master")?.probe?.videoDuration;
   const tolerance = journal.durationToleranceFrames === null ? 1 : (journal.durationToleranceFrames + 0.01) / journal.frameRate;
   const mode = manifest.coverProof?.mode;
@@ -370,7 +373,20 @@ async function inspect(journal, { root, env, logFile, job, delivery, quality, se
   try { assertFilmCoverProof({ manifest, profile, root: dirname(file) }); }
   catch { throw new FilmContinuationError("DELIVERY_COVER_UNVERIFIED"); }
   requireMatch(report.complete === true && manifest.publish?.completeVideo === true, "DELIVERY_EVIDENCE_UNVERIFIED");
-  return { manifestPath: relative(job, file), manifestSha256: report.manifestSha256, technicalQuality: "passed",
+  let controlReview;
+  if (sheet.metadata.shotControlPlan !== undefined) {
+    // This is a technical readback only. No caller-supplied notes can change
+    // the immutable delivery, release approval or service receipt.
+    try {
+      const checked = inspectControlMedia({ root: dirname(file), sheet, shotlistSha256: journal.shotlistSha256,
+        manifest, ffprobe: env.WL_FFPROBE || env.FFPROBE_PATH || "ffprobe" });
+      controlReview = { planSha256: checked.planSha256, groups: checked.groups, nextAction: checked.nextAction,
+        automaticApproval: false };
+    } catch (error) {
+      throw new FilmContinuationError(/^CONTROL_[A-Z_]+$/u.test(error.message) ? error.message : "CONTROL_MEDIA_UNVERIFIED");
+    }
+  }
+  return { ...(controlReview ? { controlReview } : {}), manifestPath: relative(job, file), manifestSha256: report.manifestSha256, technicalQuality: "passed",
     durationSeconds: duration, coverMode: mode, coverVerified: true };
 }
 

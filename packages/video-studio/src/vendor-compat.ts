@@ -17,7 +17,8 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { bindSingleShotFusion } from "./single-shot-fusion.js";
+import { bindFusionStop, bindSingleShotFusion } from "./single-shot-fusion.js";
+import { DESIGN_VERSION, designContext, designControls, runVerifiedDesign } from "./design-evidence.js";
 import { bindMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import { marketingFusionRouteSha256 } from "./prd-authority-bridge.js";
 import { bindNoCastFusion, missingObjectBrightness, noCastFormatView, noCastNarrative, objectLightingIssues } from "./no-cast-projection.js";
@@ -481,7 +482,7 @@ function lostNoCastDeclaration(metadata: unknown, shot: unknown, proposed: unkno
  *   ② `FieldQualityPipeline.runAll` 直接展开 `result.reports`，单镜异常时该字段缺失。
  *
  * 处理：入参把结构化字段（timeline/cameraMovement/lighting/backgroundSound）归一为可读字符串
- * （原始值保留在 `_raw*`），并保证 per-shot 结果始终带 `reports/logs` 数组。
+ * （原始值保留在 `_raw*`）。单镜、批次和阶段都保留检查异常，不能以空报告充当通过。
  */
 export function installVendorFieldQualityBridge(options: { log?: (line: string) => void; currentMetadata?: () => unknown } = {}): () => void {
   const log = options.log ?? (() => undefined);
@@ -541,11 +542,11 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
     };
     const repair = repairModule.RuleRepairer?.prototype;
     const batchProto = repairModule.LLMRepairer?.prototype;
+    const { extractJson } = vendorRequire(resolvePath(dirname(checkPath), "json-salvage.js")) as {
+      extractJson: (content: string) => { ok: boolean; data?: unknown };
+    };
     if (batchProto && typeof batchProto._repairBatch === "function") {
       const original = batchProto._repairBatch;
-      const { extractJson } = vendorRequire(resolvePath(dirname(checkPath), "json-salvage.js")) as {
-        extractJson: (content: string) => { ok: boolean; data?: unknown };
-      };
       // 原生按点拆分键并直接写父对象，父对象不存在会丢弃整批。
       // 只认字段规范及本批诊断，不把模型输出当成可写路径。
       const aliases = new Map<string, string>();
@@ -679,27 +680,111 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
 
     const pipelineMod = vendorRequire(pipelinePath) as { FieldQualityPipeline?: { prototype?: Record<string, unknown> } };
     const pipelineProto = pipelineMod?.FieldQualityPipeline?.prototype;
+    const observations = new AsyncLocalStorage<{ report: FusionRecord; first?: unknown }>();
+    const phase = vendorRequire(resolvePath(dirname(checkPath), "../production-engine/phases/phase-3-5-field-quality.js"))
+      .Phase35FieldQuality.prototype as FusionRecord;
+    const execute = phase.execute;
+    if (typeof execute !== "function") throw new Error("FIELD_QUALITY_PHASE_UNAVAILABLE");
+    phase.execute = async function(this: FusionRecord, state: FusionRecord) {
+      const result = fusionRecord(state.result, "字段质检");
+      const stages = (result.stages ??= {}) as FusionRecord;
+      const started = Date.now();
+      const report: FusionRecord = { status: "not_run", semantic: "not_run" };
+      const observation: { report: FusionRecord; first?: unknown } = { report };
+      stages.fieldQuality = report;
+      try {
+        const reply = await observations.run(observation, () => Reflect.apply(execute, this, [state]));
+        if (!reply?.success || observation.first) throw observation.first ?? new Error("FIELD_QUALITY_PHASE_UNVERIFIED");
+        return reply;
+      } catch (error) {
+        report.status = "unverified";
+        report.code = "FIELD_QUALITY_CHECK_FAILED";
+        throw error;
+      } finally { report.elapsedMs = Date.now() - started; }
+    };
+    restores.push(() => { phase.execute = execute; });
     if (pipelineProto && typeof pipelineProto.run === "function") {
       const originalRun = pipelineProto.run as (shot: unknown, shotId?: string) => Promise<Record<string, unknown>>;
       pipelineProto.run = async function patchedRun(this: unknown, shot: unknown, shotId?: string) {
         try {
-          const result = await originalRun.call(this, normalizeShot(shot), shotId);
+          const pipeline = this as Record<string, unknown>;
+          const rulesOnly = pipeline.maxRounds === 0;
+          const receiver = Object.create(pipeline) as Record<string, unknown>;
+          let semantic = "not_run";
+          if (pipeline.checker && typeof pipeline.checker === "object") {
+            const checker = Object.create(pipeline.checker);
+            receiver.checker = checker;
+            if (rulesOnly) checker.llmChecker = { llm: null };
+            else if (checker.llmChecker?.llm) {
+              const native = checker.llmChecker, engine = native.llm;
+              checker.llmChecker = Object.create(native);
+              checker.llmChecker.check = async (card: unknown) => {
+                // The native checker catches model errors, parser failures and
+                // timeouts as empty issue lists. Verify its actual response too.
+                let received: unknown, cause: unknown;
+                const isolated = Object.create(native);
+                isolated.llm = { reason: async (...args: unknown[]) => {
+                  try { return received = await Reflect.apply(engine.reason, engine, args); }
+                  catch (error) { cause = error; throw error; }
+                } };
+                const issues = await native.check.call(isolated, card);
+                const parsed = isPlainObject(received) && received.success === true && typeof received.content === "string"
+                  ? extractJson(received.content).data : null;
+                if (!isPlainObject(parsed) || !Array.isArray(parsed.issues) || !Array.isArray(issues)
+                  || parsed.issues.length !== issues.length || parsed.issues.some(item => !isPlainObject(item)
+                    || !/^(fatal|major|minor)$/iu.test(String(item.severity)))) {
+                  throw new Error("FIELD_QUALITY_SEMANTIC_UNVERIFIED", { cause });
+                }
+                semantic = "checked";
+                return issues;
+              };
+            }
+          }
+          // A final failure is a review result. It must never synthesize an
+          // image, a person or other defaults after the final verification.
+          receiver._handleMaxRoundsDegraded = (source: FusionRecord) => ({ ...source, _qualityDegraded: true });
+          const result = await originalRun.call(receiver, normalizeShot(shot), shotId);
+          if (!Array.isArray(result?.reports) || !result.reports.length
+            || result.reports.some(report => typeof report?.passed !== "boolean")) {
+            throw new Error("FIELD_QUALITY_REPORT_INVALID");
+          }
+          for (const report of result.reports) report.semantic = semantic;
           return {
             finalShot: (result?.finalShot ?? shot),
-            reports: Array.isArray(result?.reports) ? result.reports : [],
+            reports: result.reports,
             logs: Array.isArray(result?.logs) ? result.logs : []
           };
         } catch (err) {
-          log(`[vendor-compat] FieldQualityPipeline.run 失败（已按空报告回填）：${err instanceof Error ? err.message : String(err)}`);
-          return { finalShot: shot, reports: [], logs: [] };
+          log("[vendor-compat] 字段质检未完成，保留首个异常，禁止按空报告放行");
+          throw new Error("FIELD_QUALITY_CHECK_FAILED: " + (shotId ?? "unknown"), { cause: err });
         }
       };
       restores.push(() => { pipelineProto.run = originalRun; });
     }
     if (pipelineProto && typeof pipelineProto.runAll === "function") {
-      const originalRunAll = pipelineProto.runAll as (shots: unknown[]) => Promise<unknown>;
-      pipelineProto.runAll = async function patchedRunAll(this: unknown, shots: unknown[]) {
-        return originalRunAll.call(this, (shots ?? []).map((shot) => normalizeShot(shot)));
+      const originalRunAll = pipelineProto.runAll as (shots: unknown[]) => Promise<{ summary: FusionRecord; allReports: FusionRecord[] }>;
+      pipelineProto.runAll = async function patchedRunAll(this: FusionRecord, shots: unknown[]) {
+        if (!Array.isArray(shots) || !shots.length || typeof this.run !== "function") throw new Error("FIELD_QUALITY_INPUT_INVALID");
+        const receiver = Object.create(this), run = this.run, observation = observations.getStore();
+        let first: unknown;
+        receiver.run = async (...args: unknown[]) => {
+          if (first) throw first;
+          try { return await Reflect.apply(run, this, args); }
+          catch (error) { first ??= error; throw error; }
+        };
+        try {
+          const output = await originalRunAll.call(receiver, shots.map(normalizeShot));
+          if (first) throw first;
+          if (observation) Object.assign(observation.report, {
+            summary: output.summary,
+            status: output.summary.failed ? "needs_review" : "passed",
+            semantic: output.allReports.every(report => report.semantic === "checked") ? "checked" : "not_run",
+          });
+          return output;
+        } catch (error) {
+          if (observation) observation.first ??= first ?? error;
+          throw first ?? error;
+        }
       };
       restores.push(() => { pipelineProto.runAll = originalRunAll; });
     }
@@ -2640,9 +2725,11 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
 
     phase2.execute = function (this: FusionRecord, state: FusionRecord) {
       const policy = durationProjectionOptions({});
-      return policy.narrative && policy.speechPolicy === "none" && noCastNarrative(options.currentMetadata?.())
-        ? runSilentAudioPhase(this, executePhase2, state)
-        : Reflect.apply(executePhase2, this, [state]);
+      const metadata = options.currentMetadata?.();
+      const silent = policy.narrative && policy.speechPolicy === "none" && noCastNarrative(metadata);
+      return runVerifiedDesign(this, function(this: FusionRecord, input: FusionRecord) {
+        return silent ? runSilentAudioPhase(this, executePhase2, input) : Reflect.apply(executePhase2, this, [input]);
+      }, state, silent, metadata);
     };
     prototype.execute = async function executeHostPhase3(this: FusionPhase, state: FusionRecord): Promise<FusionRecord> {
       const start = Date.now();
@@ -2685,12 +2772,29 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         const policy = durationProjectionOptions({});
         const silentNarrative = policy.narrative && policy.speechPolicy === "none";
         const metadata = options.currentMetadata?.();
+        const controls = designControls(metadata, shots);
+        if (controls) evidence.controlsHash = controls.digest;
+        const batchBuilder = scoped._buildBatchPrompt;
+        if (typeof batchBuilder === "function") {
+          scoped._buildBatchPrompt = (batch: FusionRecord[], ...args: unknown[]) => {
+            const body = Reflect.apply(batchBuilder, scoped, [batch, ...args]);
+            const at = typeof body === "string" ? body.lastIndexOf("\n【字段最低字符数 - 硬性要求") : -1;
+            if (at < 0) throw new CinematicSkillError("DESIGN_TEMPLATE_INVALID", "缺少原生融合模板边界");
+            const nativeSource = body.slice(0, at);
+            return nativeSource + designContext(batch, true, controls, nativeSource) + body.slice(at);
+          };
+        }
         if (silentNarrative) {
           bindSilentNarrativeFusion(scoped);
           if (noCastNarrative(metadata)) {
             bindNoCastFusion(scoped, metadata);
             bindNarrativeFusionCamera(scoped, shots);
-            bindSingleShotFusion(scoped);
+            const derive = isPlainObject(metadata) && metadata.hasPerson !== true && metadata.noCharacters !== false
+              && shots.every(shot => !shot.portraitBindings && !shot.referenceImageUrls && !shot.portraitPath
+                && (!shot.characters || (Array.isArray(shot.characters) && !shot.characters.length))
+                && (!shot.characterRef || shot.characterRef === "NONE"));
+            bindSingleShotFusion(scoped, derive, controls?.guidance);
+            if (derive) evidence.derivedFields = ["costume", "makeup", "portraits", "dialogue"];
             evidence.actorRefinement = "not_applicable";
           }
         }
@@ -2702,6 +2806,8 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           bindSpokenFusion(scoped, speech, Boolean(evidence.portraitFusion));
           evidence.speechDirectionHash = speechFusionHash(speech);
         }
+        if (controls && !evidence.actorRefinement) bindSingleShotFusion(scoped, false, controls.guidance);
+        bindFusionStop(scoped, !!evidence.actorRefinement || !!controls);
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2720,20 +2826,22 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...entry, injection: entry.matched.length ? "pre" : "none",
         }));
         requireBudget();
-        const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, blueprint, registryHash, shots,
+        const blueprintHash = cinematicSkillHash({ policy: PHASE3_FUSION_POLICY_VERSION, design: DESIGN_VERSION, blueprint, registryHash, shots,
+          ...(controls ? { controlsHash: controls.digest } : {}),
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
           ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
           ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
-          ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) });
+          ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) });
         bindMarketingFusionCheckpoint(scoped, blueprintHash, shots, {
           blueprint, registryHash,
           // The checkpoint re-reads this getter before and after every shot.
           get model() { return marketingFusionRouteSha256(); },
-          policy: { version: PHASE3_FUSION_POLICY_VERSION,
+          policy: { version: PHASE3_FUSION_POLICY_VERSION, design: DESIGN_VERSION,
+            ...(controls ? { controlsHash: controls.digest } : {}),
             ...(silentNarrative ? { speechPolicy: "none" } : {}),
             ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
             ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
-            ...(evidence.actorRefinement ? { noCastFusion: "v3" } : {}) },
+            ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) },
         });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "融合返回时阶段预算已耗尽");
@@ -2742,6 +2850,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "融合返回缺镜头或包含降级/失败，不接受规则兜底", "unverified");
         }
         if (silentNarrative) assertNoSpokenPromptPackage(updated, "phase-3.fusion");
+        if (controls) designControls(metadata, updated);
         const expectedIds = new Set(shots.map((shot) => String(shot.shotId ?? shot.shot_id)));
         const outputIds = new Set<string>();
         const normalizedUpdated = updated.map((row, index) => {
@@ -2783,6 +2892,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         }
         const merged = this.mergeShots(shots, normalizedUpdated, FUSION_MERGE_FIELDS);
         const timed = await this._checkDialogueTiming(merged, blueprint);
+        if (controls) designControls(metadata, timed);
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "台词检查后阶段预算已耗尽");
         if (!Array.isArray(timed) || timed.length !== shots.length
           || new Set(timed.map((shot) => String(shot.shotId ?? shot.shot_id))).size !== shots.length) {
@@ -2813,6 +2923,9 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           qcRows.push({ shotId: id, ...qc });
           return { ...authored, _skillQC: qc, _workloomFusion: {
             schemaVersion: PHASE3_FUSION_POLICY_VERSION, status: "passed", sourceHash: p.sourceHash,
+            design: DESIGN_VERSION, writing: controls ? "decisions/v1" : "native",
+            noCastFusion: evidence.actorRefinement ? evidence.derivedFields ? "v4-fixed" : "v4" : "none",
+            ...(controls ? { controlsHash: controls.digest } : {}),
             ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
             contextHash: p.contextHash, directiveHash: p.directiveHash, promptHash: cinematicSkillHash(authored.prompt),
             blueprintHash: evidence.blueprintHash, textHandoff: p.status,
@@ -2862,20 +2975,42 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       const result = await originalProduce.call(this, blueprint, ...args);
       const stages = result.stages && typeof result.stages === "object" ? result.stages as FusionRecord : {};
       const phase = stages.phase3Fusion as FusionRecord | undefined;
+      const quality = stages.fieldQuality as FusionRecord | undefined;
+      if (quality?.status === "unverified") {
+        result.success = false;
+        throw new CinematicSkillError("FIELD_QUALITY_CHECK_FAILED", "检查未取得有效回执，拒绝规则恢复", "unverified");
+      }
+      const design = stages.phase2Design as FusionRecord | undefined;
+      if (design && design.status !== "passed") {
+        result.success = false;
+        throw new CinematicSkillError(String(design.code || "DESIGN_PHASE_FAILED"), "视听设计未通过，拒绝规则恢复", "unverified");
+      }
       if (phase && phase.status !== "passed") {
         result.success = false;
+        if (phase.code === "MARKETING_FUSION_POLICY_CHANGED") {
+          throw new CinematicSkillError("MARKETING_FUSION_POLICY_CHANGED", "同轮融合策略已变更，请保留原稿，先核对原回执和剩余预算，再安排重编。", "unverified");
+        }
         throw new CinematicSkillError(String(phase.code ?? "PHASE3_FUSION_UNVERIFIED"), "Phase3 未通过，拒绝规则恢复/提示词重建后的出片", phase.status as CinematicSkillStatus);
       }
       if (!phase) {
         const shots = Array.isArray(result.shots) ? result.shots as FusionRecord[] : [];
         const blueprintHash = cinematicSkillHash(blueprint);
+        const controls = designControls(options.currentMetadata?.(), shots);
         const speech = spokenDirection(durationProjectionOptions({}));
         const expectedSpeech = speech ? speechFusionHash(speech) : undefined;
+        // Completed legacy shots are readable only in the absence of any new
+        // projection. Never treat an old receipt as proof of controlled writing.
+        const canReadLegacy = !controls && shots.every(shot => {
+          const old = shot._workloomFusion as FusionRecord | undefined;
+          return old && old.design === undefined && old.writing === undefined && old.noCastFusion === undefined;
+        });
         const verifiedResume = result.resumed === true && shots.length > 0 && shots.every((shot) => {
           const stamp = shot._workloomFusion as FusionRecord | undefined;
           return stamp?.schemaVersion === PHASE3_FUSION_POLICY_VERSION && stamp.status === "passed"
             && stamp.blueprintHash === blueprintHash && stamp.registryHash === registryHash
-            && stamp.speechDirectionHash === expectedSpeech;
+            && stamp.speechDirectionHash === expectedSpeech && stamp.controlsHash === controls?.digest
+            && (canReadLegacy || (stamp.design === DESIGN_VERSION && stamp.writing === (controls ? "decisions/v1" : "native")
+              && ["none","v4","v4-fixed"].includes(String(stamp.noCastFusion))));
         });
         if (!verifiedResume) {
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "生产结果缺本版本融合凭据；旧断点或规则模式需重新融合", "unverified");

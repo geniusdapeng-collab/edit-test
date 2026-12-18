@@ -291,6 +291,148 @@ async function archiveOutput(projectId: string, attempt: number) {
 }
 
 describe("预生产原始结果与诚实终态", () => {
+  it.each(["approved", "g4-unverified", "locked-rejected", "mixed-rejected", "g7-drift"] as const)(
+    "逐镜精控同一次 G4 附件、G6 评审、G7 和 CLI 草稿保留原序与保护区间（%s）", async scenario => {
+      doubles.realModelRouting = true;
+      doubles.emitGates = false;
+      vi.stubEnv("PROMPT_CONTRACT_V2", "enforce");
+      vi.stubEnv("HR_DEFER_RENDER", "0");
+      vi.stubEnv("LLM_PROVIDER", "deepseek");
+      vi.stubEnv("LLM_BASE_URL", "http://g6-worker.invalid/v1");
+      vi.stubEnv("LLM_API_KEY", "fixture-only");
+      vi.stubEnv("LLM_MODEL", "deepseek-flash");
+      vi.stubEnv("LLM_FORCE_MODEL", "deepseek-flash");
+      // Deliberately use a non-lexical order. A sorted manifest alone cannot prove it.
+      const ids = ["S02", "S01"];
+      const blocked = scenario === "locked-rejected" || scenario === "mixed-rejected";
+      const plan = { version: 1, shots: ids.map((shotId, i) => ({
+        shotId, duration: 5, subject: "一片落叶", scene: "晨光下的湖面", cast: false,
+        action: i ? "涟漪逐渐散开" : "落叶触碰水面", line: null, locked: ["camera_movement"],
+        camera: i ? "沿水面平缓横移" : "固定机位观察落叶",
+        events: [{ id: "e" + i, start: 1, end: 3, action: i ? "涟漪逐渐散开" : "落叶触碰水面", protectCut: true }],
+      })) };
+      const fields = Object.fromEntries(promptFieldPolicy(SHOT_FIELD_SCHEMA_V2, false).fields.map(
+        ({ key, label }) => [key, label + "配合晨光和水面动作"],
+      ));
+      Object.assign(fields, { character: "无人物出场", portraits: "NONE", dialogue: "无台词",
+        makeup: "不适用", costume: "不适用", constraint: "9:16画幅，30fps，MP4" });
+      const prompts = ids.map(shotId => ({ shotId, duration: 5, noPeople: true,
+        prompt: "原生分镜提示词", fields: { ...fields } }));
+      const detached = structuredClone(prompts);
+      const review = doubles.review.getMockImplementation()!;
+      doubles.review.mockImplementation(async options => {
+        const verdict = await review(options);
+        if (options.context.gate !== "G4_PRD") return verdict;
+        const supplement = options.artifacts.find((a: { path: string }) => a.path.endsWith("G4_CONTROL.md"));
+        const bytes = await readFile(supplement.path);
+        expect(JSON.parse(bytes.toString("utf8"))).toEqual(plan);
+        expect(supplement.expectedSha256).toBe(renderSha256(bytes));
+        return scenario === "g4-unverified" ? { ...verdict,
+          evidence: verdict.evidence.filter((item: { path: string }) => item.path !== supplement.path) } : verdict;
+      });
+      const reviewed: string[] = [];
+      const send = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        expect(String(url)).toBe("http://g6-worker.invalid/v1/chat/completions");
+        const prompt = String(JSON.parse(String(init?.body)).messages.at(-1).content).split("\n\n【硬性输出要求】", 1)[0]!;
+        const context = JSON.parse(prompt.slice(prompt.indexOf("\n{\n") + 1));
+        const values = Object.fromEntries(context.fields.map((item: { field: string; value: unknown }) => [item.field, item.value]));
+        const shot = plan.shots.find(s => s.shotId === context.shotId)!;
+        expect(values.camera_movement).toBe(shot.camera);
+        expect(values.timeline).toContain(shot.action);
+        reviewed.push(context.shotId);
+        const checks = Object.entries(context.questions).map(([id, question]) => {
+          const field = (question as { fields: string[] }).fields[0]!;
+          const evidence = values[field];
+          if (scenario === "mixed-rejected" && field === "lighting" && shot.shotId === "S02") {
+            return { id, field, evidence, pass: false, failureCode: "LIGHTING_CONFLICT", repair: "需要调整晨光色温" };
+          }
+          return blocked && field === "camera_movement" && shot.shotId === "S02"
+            ? { id, field, evidence, pass: false, failureCode: "CAMERA_CONFLICT", repair: "需修改已锁定的运镜" }
+            : { id, field, evidence, pass: true };
+        });
+        const content = { shotId: shot.shotId, checks,
+          commonSense: [{ field: "scene", evidence: values.scene, expectation: "湖面反射随涟漪移动。", verdict: "plausible" }] };
+        return Response.json({ model: "deepseek-flash", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
+          usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 } });
+      });
+      doubles.runPreproduction.mockImplementation(async input => {
+        expect(input.metadata.shotControlPlan).toEqual(plan);
+        expect(input.metadata.customerOriginalIntent).toBe("测试预生产结果");
+        expect(input.intent).toContain(plan.shots[0]!.action);
+        const config = doubles.studioConfigs[0]!;
+        expect(config.deferRender).toBe(true);
+        for (const gate of ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"]) {
+          if (gate === "G7_FINAL" && scenario === "g7-drift") prompts[0]!.prompt += "更换镜位";
+          const verdict = await config.onApproval({ gate, vendorType: "test-gate", runId: "vendor-run", title: "完整确认单",
+            contentMd: "具体场景、角色、动作与镜头交付标准。".repeat(20), structuredArtifact: prompts });
+          if (!verdict.approved) throw new Error(gate + " " + verdict.reason);
+        }
+        return { ...success(), shots: detached, prompts };
+      });
+      const { entry, projectId, runId } = await runToTerminal(false, {
+        hasPerson: false, noCharacters: true, characters: [], shotControlPlan: plan,
+      });
+      const events = (await readFile(path.join(doubles.workDir, "archive", scope.workspaceId, projectId, "events.jsonl"), "utf8"))
+        .trim().split("\n").map(line => JSON.parse(line)).filter(event => event.kind === "gate.timing");
+      expect(doubles.runPreproduction).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledTimes(scenario === "g4-unverified" ? 0 : ids.length);
+      if (scenario !== "g4-unverified") expect(reviewed).toEqual(ids);
+      if (scenario !== "approved") {
+        const failed = scenario === "g4-unverified" ? "G4_PRD" : blocked ? "G6_PROMPT" : "G7_FINAL";
+        expect(entry.status).toBe("failed");
+        expect(entry.error).toContain(scenario === "g4-unverified" ? "CONTROL_G4_PROOF_MISSING" : failed);
+        expect(events.at(-1)).toMatchObject({ gate: failed, status: scenario === "g4-unverified" ? "error" : "rejected" });
+        if (blocked) {
+          const dir = path.join(doubles.workDir, "workspaces", scope.workspaceId, "gates", projectId, "attempt-1", "prompt-quality");
+          const audit = JSON.parse(await readFile(path.join(dir, "semantic-quality-report.json"), "utf8"));
+          expect(audit.findings).toMatchObject([
+            { shotId: "S02", field: "camera_movement", code: "CAMERA_CONFLICT", detail: plan.shots[0]!.camera },
+            ...(scenario === "mixed-rejected" ? [{ shotId: "S02", field: "lighting", code: "LIGHTING_CONFLICT" }] : []),
+            { shotId: "S02", field: "camera_movement", code: "CONTROL_FIELD_LOCKED", repairClass: "deterministic" },
+          ]);
+          expect(audit.shotOutcomes).toMatchObject([
+            { shotId: "S02", status: "needs_upstream", nextAction: "fix_upstream", contentRepairAttempts: 0 },
+            { shotId: "S01", status: "accepted", contentRepairAttempts: 0 },
+          ]);
+          expect(audit.repairAttempt).toBeNull();
+          await expect(readFile(path.join(dir, "prompt-semantic-repair-plan.json"))).rejects.toMatchObject({ code: "ENOENT" });
+        }
+        for (const name of ["prompts", "shotlist"]) {
+          await expect(archiveJson(projectId, "stages/preproduction/attempt-1." + name + ".json")).rejects.toMatchObject({ code: "ENOENT" });
+        }
+        return;
+      }
+      expect(entry.status, String(entry.error)).toBe("finished");
+      const output = (await archiveJson(projectId, "stages/preproduction/attempt-1.output.json")).value;
+      const pack = await archiveJson(projectId, output.promptsRef);
+      const cli = await archiveJson(projectId, output.cliShotlistRef);
+      const receipt = pack.value.controlReceipt;
+      expect(output).toMatchObject({ promptsSha256: renderSha256(pack.bytes), cliShotlistSha256: renderSha256(cli.bytes),
+        controlReceiptSha256: sha256Json(receipt) });
+      expect(pack.value.shotControlPlan).toEqual(plan);
+      expect(cli.value.metadata.shotControlPlan).toEqual(plan);
+      expect(cli.value.draft).toBe(true);
+      expect(receipt.planSha256).toBe(sha256Json(plan));
+      const proofs = output.productionEvidence.gates as Array<Record<string, any>>;
+      expect(proofs.find(g => g.gate === "G4_PRD")).toMatchObject({ approved: true, controlPlanSha256: sha256Json(plan) });
+      for (const gate of ["G6_PROMPT", "G7_FINAL"]) {
+        expect(proofs.find(g => g.gate === gate)).toMatchObject({ approved: true, controlReceiptSha256: output.controlReceiptSha256 });
+        const timing = events.find(event => event.gate === gate);
+        expect(timing).toMatchObject({ runId, attempt: 1, status: "passed", ms: expect.any(Number) });
+        expect(output.stageEvents).toContainEqual(expect.objectContaining({ gate, startedAt: timing.startedAt,
+          finishedAt: timing.finishedAt, status: "passed", ms: timing.ms }));
+      }
+      for (const [i, shot] of plan.shots.entries()) {
+        expect(receipt.shots[i]).toMatchObject({ shotId: shot.shotId, earliestCut: 3,
+          events: [{ id: "e" + i, begin: 5 * i + 1, end: 5 * i + 3, protected: true }] });
+        expect(receipt.shots[i].fields).toContainEqual(expect.objectContaining({ field: "camera_movement", locked: true }));
+        expect(pack.value.shots[i].prompt).toContain(shot.camera);
+        expect(pack.value.shots[i].prompt).toContain(shot.action);
+        expect(cli.value.shots[i]).toMatchObject({ shotId: shot.shotId, dialogue: [],
+          protectedRanges: [{ inSeconds: 1, outSeconds: 3 }], fields: pack.value.shots[i].fields, prompt: pack.value.shots[i].prompt });
+      }
+    });
+
   it.each(["current", "missing", "changed", "symlink", "foreign-attempt", "wrong-order", "wrong-duration", "changed-during-review", "shadow"] as const)(
     "冻结无对白 G6 仅接收同次通过的原始 G4 制作动作计划（%s）", async scenario => {
       vi.stubEnv("PROMPT_CONTRACT_V2", scenario === "shadow" ? "shadow" : "enforce");

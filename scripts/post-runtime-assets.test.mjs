@@ -16,6 +16,8 @@ const handoff = [
  'scripts/tools/lib/clarity-measure.mts', 'scripts/tools/lib/edit-film-review.mts',
  'scripts/tools/lib/service-film-workflow.mjs', 'scripts/tools/lib/edit-service-session.mjs',
  'scripts/tools/lib/codex-video-film.mjs', 'scripts/tools/lib/codex-video-film-admission.mjs',
+ 'scripts/tools/lib/control-review.mjs', 'scripts/tools/control-review.mjs',
+ 'scripts/tools/lib/film-caption-text.mjs', 'scripts/tools/edit-control-preview.mjs',
  'scripts/tools/lib/codex-video-route.mjs', 'scripts/tools/lib/provider-budget-policy.ts',
  'scripts/acceptance/lib/live/edit-canonical-budget.mjs',
 ];
@@ -52,6 +54,7 @@ test('installed runtime preserves the actual quality, entity and rhythm dependen
   'scripts/tools/full-chain-film.mts','scripts/tools/compose-film.mts','scripts/tools/film-voice-artifact.ts',
  ];
  if(existsSync(path.join(root,'bundles/ai-video/library/root-list.mjs')))dependencies.push('bundles/ai-video/library/root-list.mjs');
+ if(product.repository.endsWith('/WorkLoom-video-edit'))dependencies.push('bundles/ai-video/library/media-catalog/media-catalog.json');
  copyRuntimeSources(root,destination,dependencies);
  // Local copies only. A node_modules symlink back to the developer tree
  // would make missing package sources and vendor modules look healthy.
@@ -140,6 +143,21 @@ test('installed runtime preserves the actual quality, entity and rhythm dependen
  `]);
  assert.equal(studio.status,0,studio.stderr||studio.stdout);
  assert.match(studio.stdout,/STUDIO_INSTALLED_OK/);
+ if(product.repository.endsWith('/WorkLoom-video-edit')){
+  const review=run(['--import','tsx','scripts/tools/control-review.mjs']);
+  assert.equal(review.status,1,review.stderr);
+  assert.deepEqual(JSON.parse(review.stderr),{error:'CONTROL_ARGUMENTS_REQUIRED',automaticApproval:false});
+  // Use only installed code, a local plan and the shipped model catalog.
+  const example=readFileSync(path.join(root,'docs/examples/edit-control-plan.json'));
+  writeFileSync(path.join(destination,'plan.json'),example);
+  const preview=run(['--import','tsx','scripts/tools/edit-control-preview.mjs','plan.json']);
+  assert.equal(preview.status,0,preview.stderr);
+  const result=JSON.parse(preview.stdout);
+  assert.equal(result.preview,true);
+  assert.equal(result.approved,false);
+  assert.equal(result.dispatched,false);
+  assert.deepEqual(result.shots.map(shot=>shot.shotId),JSON.parse(example).shots.map(shot=>shot.shotId));
+ }
  const film=run(['--import','tsx','scripts/tools/full-chain-film.mts','--subtitle-persistent-text=']);
  assert.equal(film.status,1,film.stderr);
  assert.match(film.stderr,/PERSISTENT_SUBTITLE_TEXT_REQUIRED/);

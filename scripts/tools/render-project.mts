@@ -22,6 +22,10 @@ import {
   prepareShotPrompt,
   resolveShotCharacters,
   shotSpecMarkdown,
+  promptFieldPolicy,
+  SHOT_FIELD_SCHEMA_V1,
+  SHOT_FIELD_SCHEMA_V2,
+  type ShotFieldSchemaVersion,
   validateShotDurations,
   type ShotSpecReport
 } from "../../packages/video-studio/src/index.js";
@@ -55,6 +59,18 @@ interface ShotCard {
   [key: string]: unknown;
 }
 
+function previewSchema(...sources: Array<Record<string, unknown>>): ShotFieldSchemaVersion {
+  const found = sources.flatMap(source => [source.fieldSchema, source.fieldSchemaVersion])
+    .filter(value => value !== undefined);
+  if (new Set(found).size > 1) throw new Error("PREVIEW_SCHEMA_CONFLICT: 镜头与文件字段版本不一致");
+  if (found.length === 0) return SHOT_FIELD_SCHEMA_V1;
+  const version = found[0];
+  if (version !== SHOT_FIELD_SCHEMA_V1 && version !== SHOT_FIELD_SCHEMA_V2) {
+    throw new Error("PREVIEW_SCHEMA_INVALID: 镜头字段版本未知");
+  }
+  return version;
+}
+
 function loadShots(file: string): ShotCard[] {
   const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
   const list = Array.isArray(raw)
@@ -62,7 +78,8 @@ function loadShots(file: string): ShotCard[] {
     : ((raw as { shots?: ShotCard[] }).shots ?? []);
   const shots = (list as ShotCard[]).filter((s) => s && typeof s === "object" && s.shotId);
   if (shots.length === 0) throw new Error(`镜头卡为空：${file}`);
-  return shots;
+  const envelope = Array.isArray(raw) ? {} : raw as Record<string, unknown>;
+  return shots.map(shot => ({ ...shot, fieldSchema: previewSchema(envelope, shot) }));
 }
 
 /** 把 PRD 自定节奏等比缩放到目标总时长，并夹紧到模型 limits（4–15s） */
@@ -185,6 +202,7 @@ export function composePromptBySpec(
   options: { aspect: string; resolution: string; log?: (line: string) => void }
 ): ShotSpecReport {
   return prepareShotPrompt(shot as unknown as Record<string, unknown>, {
+    fieldSchemaVersion: previewSchema(shot),
     ratio: options.aspect,
     resolution: options.resolution,
     log: options.log
@@ -399,6 +417,8 @@ interface ShotResult {
   seconds: number;
   references: number;
   spec?: {
+    fieldSchema: ShotFieldSchemaVersion;
+    fieldCount: number;
     isOpening: boolean;
     charCount: number;
     promptSource: string;
@@ -523,7 +543,10 @@ for (const shot of shots) {
   const cardForPrompt: ShotCard = kbEnriched.shot;
   const specReport = composePromptBySpec(cardForPrompt, { aspect, resolution, log: (line) => console.log(line) });
   specReports.push(specReport);
+  const policy = promptFieldPolicy(specReport.fieldSchema, specReport.isOpening);
   row.spec = {
+    fieldSchema: policy.schemaVersion,
+    fieldCount: policy.fieldCount,
     isOpening: specReport.isOpening,
     charCount: specReport.charCount,
     promptSource: specReport.promptSource,
@@ -548,7 +571,7 @@ for (const shot of shots) {
   console.log(
     `[dry-run] ${shot.shotId} ${seconds}s refs=${references.map((file) => basename(file)).join("+") || "无"}`
     + ` prompt=${promptText.length}字 source=${specReport.promptSource}`
-    + ` 交付闸=${specReport.delivery.pass ? "pass" : "fail"} 字段体系=${specReport.isOpening ? "片头30" : "内容25"}`
+    + ` 交付闸=${specReport.delivery.pass ? "pass" : "fail"} 字段体系=${policy.schemaVersion} ${specReport.isOpening ? "片头" : "内容"}${policy.fieldCount}`
   );
 }
 
@@ -558,7 +581,7 @@ if (specReports.length > 0) {
     `# 出片镜头卡规范报告 · ${projectId}`,
     "",
     `- 画幅：${aspect} / ${resolution}；总时长目标：${totalSeconds}s`,
-    `- 字段规范真源：vendor field-standardizer + PromptDeliveryGuard（25 字段内容镜 / 30 字段片头）`,
+    `- 字段数按各镜的字段版本及片头标记计算，详见逐镜表。`,
     `- 交付闸：${specReports.filter((r) => r.delivery.pass).length}/${specReports.length} 通过`
     + `（未过：${specReports.filter((r) => !r.delivery.pass).map((r) => r.shotId).join("、") || "无"}）`,
     "",

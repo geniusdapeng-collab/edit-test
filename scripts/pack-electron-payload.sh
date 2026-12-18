@@ -100,12 +100,16 @@ POST_RUNTIME_ASSET_PATHS=(
   scripts/tools/lib/film-cover-burn.mts
   scripts/tools/lib/film-cover-proof.mjs
   scripts/tools/lib/film-cover-subtitles.mjs
+  scripts/tools/lib/film-caption-text.mjs
   scripts/tools/lib/film-evidence.mjs
   scripts/tools/lib/film-review.mts
   scripts/tools/lib/service-film-receipt.mts
   scripts/tools/lib/service-film-workflow.mjs
   scripts/tools/lib/edit-service-session.mjs
   scripts/tools/lib/codex-video-film.mjs
+  scripts/tools/lib/control-review.mjs
+  scripts/tools/control-review.mjs
+  scripts/tools/edit-control-preview.mjs
   scripts/tools/lib/codex-video-film-admission.mjs
   scripts/tools/lib/codex-video-route.mjs
   scripts/tools/lib/provider-budget-policy.ts

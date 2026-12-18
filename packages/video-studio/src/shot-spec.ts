@@ -29,7 +29,7 @@ import {
   type BulletTimeCapabilities,
   type BulletTimePromptAudit,
 } from "./bullet-time.js";
-import { SHOT_FIELD_SCHEMA_V1, SHOT_FIELD_SCHEMA_V2, type ShotFieldSchemaVersion } from "./prompt-contract.js";
+import { promptFieldPolicy, SHOT_FIELD_SCHEMA_V1, SHOT_FIELD_SCHEMA_V2, type ShotFieldSchemaVersion } from "./prompt-contract.js";
 
 export interface FieldSpec {
   p0: string[];
@@ -594,7 +594,8 @@ export function fieldSpecForPromptPolicy(version: ShotFieldSchemaVersion = SHOT_
   };
 }
 
-/** 25 字段的完整键列表（含 common 之外的 P0–P3 与片头 two title 字段） */
+/** Historical extraction list, including unnumbered title/subtitle copy.
+ * For numbered controls or reports use promptFieldPolicy(schema, isOpening). */
 export function specFieldKeys(includeOpeningExtras = false): string[] {
   const spec = fieldSpec();
   const keys = [...spec.p0, ...spec.p1, ...spec.p2, ...spec.p3, ...spec.opening];
@@ -1010,27 +1011,34 @@ export function prepareShotPrompt(
 /** 规范报告的 Markdown 表格（出片报告 / 审计报告共用） */
 export function shotSpecMarkdown(reports: ShotSpecReport[]): string {
   const spec = fieldSpec();
-  const openingCount = reports.some((report) => report.fieldSchema === SHOT_FIELD_SCHEMA_V2) ? 30 : 25;
+  const missing = (r: ShotSpecReport) => [...r.missingSpecFields, ...r.missingOpeningFields];
+  const out = (text: string) => text.replace(/\|/g, "\\|").replace(/[\n\r]+/g, " ");
   const lines = [
-    `> 字段规范来源：vendor field-standardizer（25 字段 = P0 ${spec.p0.length} + P1 ${spec.p1.length} + P2 ${spec.p2.length} + P3 ${spec.p3.length}）；`
-    + "**片头不再有 5 个专属字段**（主标题/副标题/标题动画/标题字体/开场音频设计）："
-    + "标题与主视觉由后期封面工位产出（cover 阶段），生成侧只出 25 字段；"
-    + `长度口径 ${spec.lengths.refinedMin}–${spec.lengths.hardMax} 字（目标 ${spec.lengths.targetMin}–${spec.lengths.targetMax}）`,
+    `> 字段规范来源为镜头卡版本与 vendor field-standardizer。普通镜 25 项（P0 ${spec.p0.length} + P1 ${spec.p1.length} + P2 ${spec.p2.length} + P3 ${spec.p3.length}）。`,
+    ...(reports.some(r => r.fieldSchema === SHOT_FIELD_SCHEMA_V1)
+      ? ["> v1 片头不再有 5 个专属字段，标题与主视觉由后期封面工位产出。"] : []),
+    ...(reports.some(r => r.fieldSchema === SHOT_FIELD_SCHEMA_V2)
+      ? ["> v2 片头单列主副标题、动画、字体与开场音频，普通首镜不自动增加这些项目。"] : []),
+    `> 旧文本检查去掉行首序号后按 ${spec.lengths.refinedMin}–${spec.lengths.hardMax} 字符检查，组装目标为 ${spec.lengths.targetMin}–${spec.lengths.targetMax}。表内字符数含序号。`,
     "",
-    "| 镜头 | 类型 | 字数 | 来源 | 25字段缺 | 交付闸 | 红线 |",
-    "|---|---|---:|---|---:|---|---|",
-    ...reports.map((r) =>
-      `| ${r.shotId} | ${r.isOpening ? `片头(${openingCount})` : "内容(25)"} | ${r.charCount} | ${r.promptSource} | `
-      + `${r.missingSpecFields.length}${r.missingSpecFields.length ? `（${r.missingSpecFields.slice(0, 3).join("、")}${r.missingSpecFields.length > 3 ? "…" : ""}）` : ""} | `
-      + `${r.delivery.pass ? "pass" : `fail(${r.delivery.issues.length})`} | ${r.redlines.length ? r.redlines.join("、") : "—"} |`
-    ),
+    "| 镜头 | 版本 | 类型 | 字符数 | 来源 | 缺项 | 文本检查 | 红线 |",
+    "|---|---|---|---:|---|---|---|---|",
+    ...reports.map(r => {
+      const policy = promptFieldPolicy(r.fieldSchema, r.isOpening);
+      const absent = missing(r);
+      return `| ${out(r.shotId)} | ${r.fieldSchema === SHOT_FIELD_SCHEMA_V2 ? "v2" : "v1"} | ${r.isOpening ? "片头" : "内容"}(${policy.fieldCount}) | `
+        + `${r.charCount} | ${r.promptSource} | ${absent.length ? absent.join("、") : "—"} | `
+        + `${r.delivery.pass ? "pass" : `fail(${r.delivery.issues.length})`} | ${out(r.redlines.join("、")) || "—"} |`;
+    }),
     ""
   ];
-  const problems = reports.filter((r) => !r.delivery.pass || r.redlines.length > 0 || r.missingSpecFields.length > 0);
+  const problems = reports.filter(r => !r.delivery.pass || r.redlines.length || missing(r).length);
   if (problems.length > 0) {
     lines.push("**未通过明细**", "");
     for (const r of problems) {
-      lines.push(`- ${r.shotId}：${[...r.delivery.issues, ...r.redlines.map((w) => `内容红线命中「${w}」`)].join("；") || `缺字段 ${r.missingSpecFields.join("、")}`}`);
+      const issues = [...r.delivery.issues, ...r.redlines.map(w => `内容红线命中「${w}」`)];
+      if (missing(r).length) issues.push(`缺字段 ${missing(r).join("、")}`);
+      lines.push(`- ${out(r.shotId)}：${out(issues.join("；"))}`);
     }
     lines.push("");
   }

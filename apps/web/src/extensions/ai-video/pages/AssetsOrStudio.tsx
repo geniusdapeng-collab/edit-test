@@ -1,6 +1,7 @@
 /**
  * 单路由双视图（T-2026-0921-0002）：
  *   /ai-video/assets             → 片库/脚本 CMS（原有能力）
+ *   /ai-video/assets?tab=controls → 逐镜精控（计划、版本、锁定与预生产参数）
  *   /ai-video/assets?tab=studio  → 生成工作室（选模型 · 报价 · 出片 · 发布）
  *   /ai-video/assets?tab=delivery → 交付包（多风格版本选择 · 旁挂字幕 · 本地返修）
  *

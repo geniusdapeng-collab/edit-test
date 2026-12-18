@@ -14,6 +14,8 @@
  *      越权查询返回空而非 403（L7.1）。
  */
 import { z } from "zod";
+import { shotControlPlanSchema } from "@hyperreality/video-studio/shot-controls";
+import { readControlPlan, saveControlPlan, validControlPlan } from "./control-plan.js";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { TRPCError } from "@trpc/server";
@@ -535,6 +537,7 @@ const studioRouter = router({
     .input(z.object({
       projectId: z.string().min(1).optional(),
       ...restartFields,
+      controlVersion: z.number().int().positive().max(2147483647).optional(),
       intent: z.string().min(1).max(2000),
       metadata: z.record(z.string(), z.unknown()).optional(),
       /** 兼容旧字段：显式指定营销/叙事；与 route 同时给出时以 route 为准 */
@@ -547,6 +550,26 @@ const studioRouter = router({
       const durationSec = studioDurationOf(input.metadata);
       validateRestart(input);
       const scope = scopeOf(ctx.identity);
+      const inline = input.metadata?.shotControlPlan;
+      if (input.metadata?.controlVersion !== undefined || (input.projectId && inline !== undefined)
+        || (!input.projectId && input.controlVersion !== undefined)) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "已有项目请用顶层 controlVersion。新项目请用 metadata.shotControlPlan。" });
+      }
+      if (input.controlVersion !== undefined && input.projectId) {
+        const saved = await readControlPlan(scope, input.projectId);
+        if (!saved.plan || saved.version !== input.controlVersion) {
+          throw new TRPCError({ code: "CONFLICT", message: "STALE_REVISION 精控草稿版本与当前版本不符" });
+        }
+        input.metadata = { ...input.metadata, shotControlPlan: saved.plan, controlVersion: saved.version };
+      } else if (inline !== undefined) {
+        input.metadata = { ...input.metadata, shotControlPlan: validControlPlan(inline) };
+      }
+      if (input.metadata?.shotControlPlan) {
+        const plan = validControlPlan(input.metadata.shotControlPlan);
+        if (plan.shots.reduce((sum, shot) => sum + shot.duration, 0) !== durationSec) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "TIMING_UNSAT 精控镜长之和必须与项目时长一致" });
+        }
+      }
       const explicitRoute = input.route !== "auto"
         ? input.route
         : input.isMarketing === undefined
@@ -624,6 +647,7 @@ const studioRouter = router({
        * 把控制权交回调用方（后续走 video.explainer.shotbook → submit → finalize，每步都有门）。
        */
       if (decision.route === "explainer") {
+        if (inline !== undefined) throw new TRPCError({ code: "BAD_REQUEST", message: "精控卡只支持营销或叙事片" });
         const draft = await createExplainerDraft(scope, {
           intent: input.intent,
           by: ctx.identity.memberNo,
@@ -840,6 +864,14 @@ const studioRouter = router({
 /* ================= cms：渲染脚本 CMS（§6） ================= */
 
 const cmsRouter = router({
+  controlPlan: protectedProcedure
+    .input(z.object({ projectId: checkpointId, version: z.number().int().positive().max(2147483647).optional() }).strict())
+    .query(({ ctx, input }) => readControlPlan(scopeOf(ctx.identity), input.projectId, input.version)),
+
+  saveControlPlan: writeProcedure
+    .input(z.object({ projectId: checkpointId, expectedVersion: z.number().int().nonnegative().max(2147483646), plan: shotControlPlanSchema }).strict())
+    .mutation(({ ctx, input }) => saveControlPlan(scopeOf(ctx.identity), ctx.identity.memberNo, input)),
+
   /**
    * 创建初版脚本（v1，draft）：预生产镜头卡 → 渲染脚本的第一步。
    *
@@ -912,6 +944,7 @@ const cmsRouter = router({
       md: z.string().min(1),
       fields: z.record(z.string(), z.unknown()).optional(),
       charCheck: z.record(z.string(), z.unknown()).optional(),
+      expectedVersion: z.number().int().positive().optional(),
       diffSummary: z.string().default("工作台手工编辑"),
     }))
     .mutation(async ({ ctx, input }) => {
@@ -920,6 +953,7 @@ const cmsRouter = router({
           md: input.md,
           fields: input.fields,
           charCheck: input.charCheck,
+          expectedVersion: input.expectedVersion,
           diffSummary: input.diffSummary,
           by: ctx.identity.memberNo,
         });
@@ -940,6 +974,9 @@ const cmsRouter = router({
           [scope.workspaceId, input.scriptKey, input.version],
         ))[0];
         if (!script) throw new RenderScriptError("NOT_FOUND", `渲染脚本 ${input.scriptKey} v${input.version} 不存在`);
+        if (script.char_check?.requiresRecompile === true) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "手改稿需重编并重新审核，不能沿用原批准。" });
+        }
         const { rules, defaultLevel } = await loadActiveRules(getAppPool(), scope);
         const verdict = judge({
           object: { type: "render_script", id: script.id },

@@ -17,6 +17,9 @@ import {
   type ProducerVerdict,
   type ScenePolicyReport,
 } from "@hyperreality/video-studio";
+import { shotControlPlanSchema } from "@hyperreality/video-studio/shot-controls";
+import { controlDelivery } from "./control-delivery.js";
+import { contractFileNames, legacyPromptOrder, shotOrderError } from "./g6-contract-order.js";
 import { verifyMarketingFacts } from "./marketing-authority.js";
 import { verifyApprovedSourceAdoption } from "./approved-source-plan.js";
 import { archiveWorkDir, projectRunLockKey } from "./archive-host.js";
@@ -182,25 +185,72 @@ async function currentSource(app: AppPool, scope: Scope, projectId: string): Pro
       sourceSha256: after.sourceSha256 as string | null, reason: after.reason, evidence: after.evidence } };
   });
 }
-async function sourceForShot(
-  app: AppPool,
-  scope: Scope,
-  projectId: string,
-  shotId: string | null,
-  workDir: string,
-  env: NodeJS.ProcessEnv = process.env,
-  purpose: "model-input" | "archive-read" = "model-input",
-): Promise<Source> {
+interface ProductionReadInput {
+  app: AppPool; scope: Scope; projectId: string; env?: NodeJS.ProcessEnv; workDir?: string;
+}
+
+// A status fingerprint covers the two actual archive byte streams and the
+// current selection. It never grants qualification, review reuse or dispatch.
+async function readProductionHead(input: ProductionReadInput) {
+  const { app, scope, projectId, env = process.env, workDir = archiveWorkDir(env) } = input;
   const { row, decision } = await currentSource(app, scope, projectId);
   const root = await archiveRoot(scope, projectId, workDir);
   if (row.output_ref !== `stages/preproduction/attempt-${row.attempt}.output.json`) fail("SOURCE_PATH_INVALID", "预生产输出引用不符合当前执行编号");
-  const output = record(JSON.parse((await readBytes(root, row.output_ref, row.output_sha256)).toString("utf8")), "预生产输出结构非法");
+  const outputBytes = await readBytes(root, row.output_ref, row.output_sha256);
+  const output = record(JSON.parse(outputBytes.toString("utf8")), "预生产输出结构非法");
   if (output.success !== true || output.degraded === true) fail("PREPRODUCTION_UNVERIFIED", "预生产未成功或处于降级状态");
   const authority = record(output.productionEvidence, "缺少服务预生产资格证据，旧档案需重新执行");
   if (authority.schemaVersion !== "workloom.preproduction-authority/v1" || authority.issuer !== "workloom.studio-worker"
     || authority.tenantId !== scope.tenantId || authority.workspaceId !== scope.workspaceId || authority.projectId !== projectId
     || authority.attempt !== row.attempt || authority.runId !== row.run_id || authority.pipelineKind !== row.kind) fail("PREPRODUCTION_UNVERIFIED", "服务预生产证据身份不一致");
+  const ref = `stages/preproduction/attempt-${row.attempt}.prompts.json`;
+  if (output.promptsRef !== ref || typeof output.promptsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(output.promptsSha256)) fail("SOURCE_INVALID", "缺少本次完整提示词归档摘要");
+  const promptBytes = await readBytes(root, ref, output.promptsSha256);
+  const prompts = record(JSON.parse(promptBytes.toString("utf8")), "提示词归档结构非法");
+  if (prompts.attempt !== row.attempt || prompts.stageId !== "preproduction" || prompts.pipelineKind !== row.kind || prompts.fieldsTrimmed === true) fail("SOURCE_INVALID", "提示词归档不是完整的当前执行产物");
+  const shots = Array.isArray(prompts.shots) ? prompts.shots as JsonRecord[] : [];
+  const promptsHash = output.promptsSha256;
+  const ids = shots.map(shot => shot?.shotId);
+  if (!ids.length || ids.some(id => typeof id !== "string" || !id.trim()) || new Set(ids).size !== ids.length) {
+    fail("SOURCE_INVALID", "当前档案镜头号为空或重复");
+  }
+  const mode = loadPipelineFeatureFlags(env).promptContract;
+  const revision = { projectId, sourceStageRunId: row.id, sourceAttempt: row.attempt, promptsSha256: promptsHash,
+    sourceRevision: sha256Json({ scope: [scope.tenantId, scope.workspaceId, projectId], run: row.run_id, stage: row.id,
+      attempt: row.attempt, outputSha256: row.output_sha256, promptsSha256: promptsHash, ids, decision, mode }) };
+  return { row, decision, root, output, prompts, promptsHash, authority, shots, mode, revision };
+}
+
+export async function productionSourceRevision(input: ProductionReadInput) {
+  return (await readProductionHead(input)).revision;
+}
+
+async function sourceForShot(
+  app: AppPool,
+  scope: Scope,
+  projectId: string,
+  shotId: string,
+  workDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  purpose: "model-input" | "archive-read" = "model-input",
+): Promise<Source> {
+  // A qualification or submission always opens a new, fully verified source.
+  const snapshot = await productionSnapshot({ app, scope, projectId, env, workDir }, purpose);
+  return snapshot.forShot(shotId);
+}
+
+async function productionSnapshot(input: ProductionReadInput, purpose: "model-input" | "archive-read") {
+  const { scope, projectId, env = process.env, workDir = archiveWorkDir(env) } = input;
+  const { row, decision, root, output, authority, prompts, promptsHash, shots, mode, revision } = await readProductionHead(input);
+  type ContractFile = { path: string; sha256: string; parent: string; relative: string; bytes?: Buffer };
+  const files = new Map<string, ContractFile>();
+  let contractBytesHeld = 0;
   const gates = Array.isArray(authority.gates) ? authority.gates as JsonRecord[] : [];
+  const controlled = prompts.shotControlPlan !== undefined || prompts.controlReceipt !== undefined
+    || output.controlReceiptSha256 !== undefined
+    || gates.some(g => g.controlReceiptSha256 !== undefined || g.controlPlanSha256 !== undefined);
+  let controlSupplement: string | undefined;
+  if (controlled && mode !== "enforce") fail("CONTROL_POLICY_REQUIRED", "精控归档需要持续启用完整合同核验");
   const repair = authority.approvedSourceRepair === undefined ? null : record(authority.approvedSourceRepair, "修复来源关系无效");
   const adoption = repair ? await (async () => {
     if (row.kind !== "marketing" || repair.mode !== "approved-source-prompt-repair"
@@ -264,15 +314,25 @@ async function sourceForShot(
         const evidencePath = supplied.startsWith(`${base}${path.sep}`) ? supplied : path.resolve(base, path.relative(path.resolve(workDir), supplied));
         const parent = allowed.find(dir => evidencePath.startsWith(`${dir}${path.sep}`));
         if (!parent || await realpath(parent) !== parent) fail("SOURCE_PATH_INVALID", `${key} 审核证据不属于当前作用域执行`);
-        await readBytes(parent, path.relative(parent, evidencePath), item.sha256);
+        const bytes = await readBytes(parent, path.relative(parent, evidencePath), item.sha256);
+        const name = path.basename(evidencePath);
+        if (key === "G4_PRD" && name === "G4_CONTROL.md") {
+          if (controlSupplement || !controlled || item.scope !== "complete-text")
+            fail("CONTROL_PROOF_MISMATCH", "精控附件重复、缺少计划或未经全文审核");
+          controlSupplement = sha256Json(JSON.parse(bytes.toString("utf8")));
+        }
+        if (key === "G6_PROMPT" && name.startsWith("prompt-contract-") && name.endsWith(".json")) {
+          if (files.has(name) || item.scope !== "complete-text") fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同路径重复或证据范围不符");
+          // Bound request-local memory. Larger archives still work by
+          // re-reading individual originals against their pinned hashes.
+          const retain = contractBytesHeld + bytes.length <= 8_000_000;
+          if (retain) contractBytesHeld += bytes.length;
+          files.set(name, { path: item.path, sha256: item.sha256, parent, relative: path.relative(parent, evidencePath),
+            ...(retain ? { bytes } : {}) });
+        }
       }
     }
   }
-  const ref = `stages/preproduction/attempt-${row.attempt}.prompts.json`;
-  if (output.promptsRef !== ref || typeof output.promptsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(output.promptsSha256)) fail("SOURCE_INVALID", "缺少本次完整提示词归档摘要");
-  const prompts = record(JSON.parse((await readBytes(root, ref, output.promptsSha256)).toString("utf8")), "提示词归档结构非法");
-  if (prompts.attempt !== row.attempt || prompts.stageId !== "preproduction" || prompts.pipelineKind !== row.kind || prompts.fieldsTrimmed === true) fail("SOURCE_INVALID", "提示词归档不是完整的当前执行产物");
-  const shots = Array.isArray(prompts.shots) ? prompts.shots as JsonRecord[] : [];
   if (row.kind === "marketing") {
     if (typeof output.marketingFactsRef !== "string" || typeof output.marketingFactsSha256 !== "string") fail("MARKETING_FACTS_REQUIRED", "营销预生产缺少当前来源事实包");
     const facts = await verifyMarketingFacts({ root, ref: output.marketingFactsRef, sha256: output.marketingFactsSha256,
@@ -284,14 +344,10 @@ async function sourceForShot(
       fail("MARKETING_G1_UNBOUND", "最终镜头事实审核没有绑定同一完整历史来源交接");
     }
   }
-  const matching = shotId === null ? shots.slice(0, 1) : shots.filter(shot => shot.shotId === shotId);
-  if (matching.length !== 1) fail("SHOT_NOT_FOUND", "镜头不存在或重复，不能签发资格");
-  const shot = matching[0]!;
-  if (shot.degraded === true || typeof shot.prompt !== "string" || !shot.prompt.trim()) fail("SOURCE_INVALID", "镜头提示词缺失或已降级");
-  const shotFields = record(shot.fields, "镜头结构字段缺失或被裁剪");
-  let promptContractSha256: string | null = null;
-  let promptContract: PromptContract | null = null;
-  if (loadPipelineFeatureFlags(env).promptContract === "enforce") {
+  const byId = new Map(shots.map(item => [item.shotId as string, item]));
+  const summariesById = new Map<string, JsonRecord>();
+  const verifiedFiles = new Map<string, ContractFile>();
+  if (mode === "enforce") {
     const g6 = gates.find((gate) => gate.gate === "G6_PROMPT");
     const g7 = gates.find((gate) => gate.gate === "G7_FINAL");
     const summaries = g6?.promptContract;
@@ -307,71 +363,30 @@ async function sourceForShot(
       || canonicalRenderJson(g7Contract) !== canonicalRenderJson(summaries)) {
       fail("PREPRODUCTION_GATES_UNVERIFIED", "G7 未绑定与 G6 相同的字段合同");
     }
-    const summary = (summaries as JsonRecord[]).find((item) => item.shotId === shot.shotId);
-    if (!summary) fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同不包含当前镜头");
-    const evidence = Array.isArray(g6.evidence) ? g6.evidence as JsonRecord[] : [];
-    const contractEvidence = evidence.find((item) =>
-      typeof item.path === "string"
-      && path.basename(item.path).startsWith(`prompt-contract-${String(shot.shotId).replace(/[^A-Za-z0-9._-]/g, "_")}`));
-    if (!contractEvidence || typeof contractEvidence.path !== "string" || typeof contractEvidence.sha256 !== "string") {
-      fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同文件未归档");
+    const ids = [...byId.keys()];
+    const order = legacyPromptOrder(g6) ?? (ids.length === 1 ? ids : []);
+    if (shotOrderError(order) || order.length !== shots.length || summaries.length !== shots.length
+      || files.size !== shots.length || ids.some((id, index) => id !== order[index])
+      || shotOrderError(summaries.map(item => item.shotId))) {
+      fail("PREPRODUCTION_GATES_UNVERIFIED", "G6/G7 镜号、顺序或合同数量与本轮档案不符");
     }
-    const contractFile = contractEvidence.path;
-    const contractRoot = path.dirname(path.dirname(contractFile));
-    const contractBytes = await readBytes(contractRoot, path.relative(contractRoot, contractFile), contractEvidence.sha256);
-    let contract: PromptContract;
-    try { contract = JSON.parse(contractBytes.toString("utf8")) as PromptContract; }
-    catch { fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同不是合法 JSON"); }
-    // 归档 JSON 可能语法有效却缺失绑定项或请求子结构。仅转换合同校验中的类型错误。
-    let validation: ReturnType<typeof validatePromptContract>;
-    try { validation = validatePromptContract(contract); }
-    catch (error) {
-      if (!(error instanceof TypeError)) throw error;
-      fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同结构无效");
-    }
-    if (!validation.valid || contract.shotId !== shot.shotId || contract.prompt !== shot.prompt) {
-      fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同与当前镜头字节或绑定矩阵不一致");
-    }
-    for (const key of ["shotId", "fieldSchema", "fieldCount", "fieldsSha256", "promptSha256", "requestSha256"] as const) {
-      if (summary[key] !== contract[key]) fail("PREPRODUCTION_GATES_UNVERIFIED", `G6/G7 合同摘要与原件不一致：${key}`);
-    }
-    for (const binding of contract.bindings) {
-      const value = shotFields[binding.field] ?? shot[binding.field];
-      if (value === undefined || sha256Json(value) !== binding.valueSha256) {
-        fail("PREPRODUCTION_GATES_UNVERIFIED", `G6 字段值漂移：${binding.field}`);
+    const manifest = (g6.promptQuality as { evidence?: {
+      contracts: Array<{ path: string; sha256: string }>;
+      orderedShotIds?: string[];
+    } } | undefined)?.evidence;
+    for (const summary of summaries as JsonRecord[]) summariesById.set(summary.shotId as string, summary);
+    const used = new Set<string>();
+    for (const [index, id] of ids.entries()) {
+      const [name, legacy] = contractFileNames(id);
+      const file = files.get(name!) ?? (legacy && !manifest?.orderedShotIds ? files.get(legacy) : undefined);
+      const ref = manifest?.contracts[index];
+      if (!summariesById.has(id) || !file || used.has(file.path)
+        || (manifest && (ref?.path !== file.path || ref.sha256 !== file.sha256))) {
+        fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同文件未逐镜唯一归档或摘要不一致");
       }
+      used.add(file.path);
+      verifiedFiles.set(id, file);
     }
-    promptContractSha256 = renderSha256(contractBytes);
-    promptContract = contract;
-  }
-  const g5 = gates.find(gate => gate.gate === "G5_PORTRAIT")!;
-  const consent = (g5.archiveReuse as JsonRecord | undefined)?.realPersonConsent;
-  if (consent !== undefined) {
-    const permission = record(consent, "缺少本次肖像授权");
-    if (permission.tenantId !== scope.tenantId || permission.workspaceId !== scope.workspaceId
-      || permission.purpose !== "video-reference-only" || permission.modelId !== "happywan"
-      || promptContract?.request.modelId !== "happywan" || promptContract.request.provider !== "happywan"
-      || promptContract.request.providerModel !== "happywan") {
-      fail("PROMPT_CONTRACT_ASSET_INVALID", "真人授权与当前租户、工作区、用途或 HappyWan 模型不符");
-    }
-  }
-  const happyWanReferenceImages = promptContract?.request.provider === "happywan"
-    ? happyWanPortraitBinding(promptContract, shot, g5, path.join(await realpath(workDir), "workspaces", component(scope.workspaceId)))
-    : undefined;
-  if (prompts.sceneArchiveSha256 !== undefined || promptContract?.sceneReference || shotFields.sceneReferences !== undefined) {
-    const digest = prompts.sceneArchiveSha256;
-    if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) || !promptContract || !happyWanReferenceImages
-      || ["G6_PROMPT", "G7_FINAL"].some(id => gates.find(g => g.gate === id)?.sceneArchiveSha256 !== digest)) {
-      fail("PROMPT_CONTRACT_ASSET_INVALID", "场景清单缺少 G6/G7 摘要或正式镜头合同");
-    }
-    // Metadata/status reads and post-only delivery use the signed historical contract.
-    // Every path that can issue or use a qualification must instead re-read the live grant and image.
-    const scene = purpose === "archive-read" ? promptContract.sceneReference : verifiedScene({
-      pin: sceneManifest(env), digest, scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId },
-      shots: shots.map(s => ({ shotId: s.shotId })), shotId: String(shot.shotId), modelId: promptContract.request.modelId,
-      aspectRatio: String(promptContract.request.parameters.aspect_ratio), scene: promptContract.sceneReference, field: shotFields.sceneReferences,
-    });
-    if (scene) happyWanReferenceImages.push({ role: "reference_image", mediaType: "image/jpeg", bytes: scene.bytes, sha256: scene.sha256 });
   }
   let policies: ReturnType<typeof loadScenePolicies>;
   try {
@@ -394,17 +409,131 @@ async function sourceForShot(
     report = record(JSON.parse((await readBytes(root, reportRef, output.scenePolicyReportSha256)).toString("utf8")), "片型报告结构非法") as unknown as ScenePolicyReport;
     shotlist = record(JSON.parse((await readBytes(root, shotlistRef, output.shotlistSha256)).toString("utf8")), "完整片单结构非法");
   }
-  if (typeof shot.shotId !== "string" || !shot.shotId.trim()) fail("SOURCE_INVALID", "镜头号非法");
-  try {
-    verifyScenePolicyProductionSource({ decision, policy, projectId, attempt: row.attempt, shotId: shotId ?? shot.shotId,
-      output, prompts, report, shotlist });
-  } catch (error) {
-    if (error instanceof ScenePolicyRenderGateError) fail("SCENE_POLICY_UNVERIFIED", error.message);
-    throw error;
+  if (controlled) {
+    const parsed = shotControlPlanSchema.safeParse(prompts.shotControlPlan);
+    const digest = output.controlReceiptSha256;
+    const mismatch = "精控稿与已审 G4、G6、G7 或最终片单不一致";
+    if (!parsed.success || typeof digest !== "string" || !/^[a-f0-9]{64}$/u.test(digest)
+      || controlSupplement !== sha256Json(parsed.data)
+      || gates.find(g => g.gate === "G4_PRD")?.controlPlanSha256 !== controlSupplement
+      || ["G6_PROMPT", "G7_FINAL"].some(key => gates.find(g => g.gate === key)?.controlReceiptSha256 !== digest)
+      || !prompts.controlReceipt || sha256Json(prompts.controlReceipt) !== digest
+      || output.cliShotlistRef !== shotlistRef || typeof output.cliShotlistSha256 !== "string"
+      || !/^[a-f0-9]{64}$/u.test(output.cliShotlistSha256)
+      || (shotlist && output.shotlistSha256 !== output.cliShotlistSha256)) fail("CONTROL_PROOF_MISMATCH", mismatch);
+    // Even without a scene policy the CLI handoff must be byte-bound. Keep it
+    // separate from the scene-policy gate, which requires null in that case.
+    const sheet = shotlist ?? record(JSON.parse((await readBytes(root, shotlistRef, output.cliShotlistSha256))
+      .toString("utf8")), mismatch);
+    const meta = record(sheet.metadata, mismatch), source = record(sheet.source, mismatch);
+    const cards = sheet.shots as JsonRecord[];
+    if (sheet.schemaVersion !== "workloom.preproduction-cli-handoff/v1" || sheet.projectId !== projectId
+      || source.issuer !== "workloom.studio-worker" || source.tenantId !== scope.tenantId
+      || source.workspaceId !== scope.workspaceId || source.projectId !== projectId
+      || source.runId !== row.run_id || source.attempt !== row.attempt
+      || !meta.shotControlPlan || sha256Json(meta.shotControlPlan) !== controlSupplement
+      || !Array.isArray(cards) || cards.length !== shots.length || shots.length !== parsed.data.shots.length)
+      fail("CONTROL_PROOF_MISMATCH", mismatch);
+    const originals: PromptContract[] = [];
+    for (const [i, authored] of parsed.data.shots.entries()) {
+      const card = cards[i], shot = shots[i]!, file = verifiedFiles.get(authored.shotId);
+      if (!file || shot.shotId !== authored.shotId || card?.shotId !== authored.shotId
+        || (card.shot_id !== undefined && card.shot_id !== authored.shotId)
+        || card.duration !== authored.duration || shot.durationSec !== authored.duration
+        || card.prompt !== shot.prompt || !card.fields || sha256Json(card.fields) !== sha256Json(shot.fields)
+        || !Array.isArray(card.dialogue) || (authored.line === null ? card.dialogue.length !== 0
+          : card.dialogue.length !== 1 || card.dialogue[0]?.text !== authored.line)
+        || authored.events?.some(event => event.protectCut && !(Array.isArray(card.protectedRanges)
+          && card.protectedRanges.some(span => span?.inSeconds === event.start && span?.outSeconds === event.end))))
+        fail("CONTROL_PROOF_MISMATCH", mismatch);
+      const bytes = file.bytes ?? await readBytes(file.parent, file.relative, file.sha256);
+      originals.push(JSON.parse(bytes.toString("utf8")) as PromptContract);
+    }
+    try {
+      if (sha256Json(controlDelivery(parsed.data, originals)) !== digest) fail("CONTROL_PROOF_MISMATCH", mismatch);
+    } catch (error) {
+      if (error instanceof SubmissionError) throw error;
+      fail("CONTROL_PROOF_MISMATCH", mismatch);
+    }
   }
-  return { row, root, output, prompts, promptsHash: output.promptsSha256, shot, promptContractSha256, promptContract, happyWanReferenceImages,
-    ...(adoption ? { approvedSourceRepair: { mode: "approved-source-prompt-repair" as const,
-      planDigest: repair!.planDigest as string, adoptionRef: repair!.adoptionRef as string, adoptionSha256: repair!.adoptionSha256 as string } } : {}) };
+  const forShot = async (shotId: string): Promise<Source> => {
+    const shot = byId.get(shotId);
+    if (!shot) fail("SHOT_NOT_FOUND", "镜头不存在，不能签发资格");
+    if (shot.degraded === true || typeof shot.prompt !== "string" || !shot.prompt.trim()) fail("SOURCE_INVALID", "镜头提示词缺失或已降级");
+    const shotFields = record(shot.fields, "镜头结构字段缺失或被裁剪");
+    let promptContractSha256: string | null = null;
+    let promptContract: PromptContract | null = null;
+    if (mode === "enforce") {
+      const summary = summariesById.get(shotId);
+      const file = verifiedFiles.get(shotId);
+      if (!summary || !file) fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 未绑定当前镜头原件");
+      const contractBytes = file.bytes ?? await readBytes(file.parent, file.relative, file.sha256);
+      let contract: PromptContract;
+      try { contract = JSON.parse(contractBytes.toString("utf8")) as PromptContract; }
+      catch { fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同不是合法 JSON"); }
+      // 归档 JSON 可能语法有效却缺失绑定项或请求子结构。仅转换合同校验中的类型错误。
+      let validation: ReturnType<typeof validatePromptContract>;
+      try { validation = validatePromptContract(contract); }
+      catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同结构无效");
+      }
+      if (!validation.valid || contract.shotId !== shot.shotId || contract.prompt !== shot.prompt) {
+        fail("PREPRODUCTION_GATES_UNVERIFIED", "G6 字段合同与当前镜头字节或绑定矩阵不一致");
+      }
+      for (const key of ["shotId", "fieldSchema", "fieldCount", "fieldsSha256", "promptSha256", "requestSha256"] as const) {
+        if (summary[key] !== contract[key]) fail("PREPRODUCTION_GATES_UNVERIFIED", `G6/G7 合同摘要与原件不一致：${key}`);
+      }
+      for (const binding of contract.bindings) {
+        const value = shotFields[binding.field] ?? shot[binding.field];
+        if (value === undefined || sha256Json(value) !== binding.valueSha256) {
+          fail("PREPRODUCTION_GATES_UNVERIFIED", `G6 字段值漂移：${binding.field}`);
+        }
+      }
+      promptContractSha256 = file.sha256;
+      promptContract = contract;
+    }
+    const g5 = gates.find(gate => gate.gate === "G5_PORTRAIT")!;
+    const consent = (g5.archiveReuse as JsonRecord | undefined)?.realPersonConsent;
+    if (consent !== undefined) {
+      const permission = record(consent, "缺少本次肖像授权");
+      if (permission.tenantId !== scope.tenantId || permission.workspaceId !== scope.workspaceId
+        || permission.purpose !== "video-reference-only" || permission.modelId !== "happywan"
+        || promptContract?.request.modelId !== "happywan" || promptContract.request.provider !== "happywan"
+        || promptContract.request.providerModel !== "happywan") {
+        fail("PROMPT_CONTRACT_ASSET_INVALID", "真人授权与当前租户、工作区、用途或 HappyWan 模型不符");
+      }
+    }
+    const happyWanReferenceImages = promptContract?.request.provider === "happywan"
+      ? happyWanPortraitBinding(promptContract, shot, g5, path.join(await realpath(workDir), "workspaces", component(scope.workspaceId)))
+      : undefined;
+    if (prompts.sceneArchiveSha256 !== undefined || promptContract?.sceneReference || shotFields.sceneReferences !== undefined) {
+      const digest = prompts.sceneArchiveSha256;
+      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) || !promptContract || !happyWanReferenceImages
+        || ["G6_PROMPT", "G7_FINAL"].some(id => gates.find(g => g.gate === id)?.sceneArchiveSha256 !== digest)) {
+        fail("PROMPT_CONTRACT_ASSET_INVALID", "场景清单缺少 G6/G7 摘要或正式镜头合同");
+      }
+      // Metadata/status reads and post-only delivery use the signed historical contract.
+      // Every path that can issue or use a qualification must instead re-read the live grant and image.
+      const scene = purpose === "archive-read" ? promptContract.sceneReference : verifiedScene({
+        pin: sceneManifest(env), digest, scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId },
+        shots: shots.map(s => ({ shotId: s.shotId })), shotId: String(shot.shotId), modelId: promptContract.request.modelId,
+        aspectRatio: String(promptContract.request.parameters.aspect_ratio), scene: promptContract.sceneReference, field: shotFields.sceneReferences,
+      });
+      if (scene) happyWanReferenceImages.push({ role: "reference_image", mediaType: "image/jpeg", bytes: scene.bytes, sha256: scene.sha256 });
+    }
+    try {
+      verifyScenePolicyProductionSource({ decision, policy, projectId, attempt: row.attempt, shotId,
+        output, prompts, report, shotlist });
+    } catch (error) {
+      if (error instanceof ScenePolicyRenderGateError) fail("SCENE_POLICY_UNVERIFIED", error.message);
+      throw error;
+    }
+    return { row, root, output, prompts, promptsHash, shot, promptContractSha256, promptContract, happyWanReferenceImages,
+      ...(adoption ? { approvedSourceRepair: { mode: "approved-source-prompt-repair" as const,
+        planDigest: repair!.planDigest as string, adoptionRef: repair!.adoptionRef as string, adoptionSha256: repair!.adoptionSha256 as string } } : {}) };
+  };
+  return { shots, revision, forShot };
 }
 
 /** G5 files and G6 asset rows are independently verified above. Bind their order before any reviewer or provider call. */
@@ -714,38 +843,51 @@ function marketingShotReview(source: Source, contract: PromptContract) {
 }
 
 /** 正常 UI / CLI 只读当前服务档案中的镜头；不需要手工 CMS 插行作为前置。 */
-export async function listProductionShots(input: {
-  app: AppPool; scope: Scope; projectId: string; env?: NodeJS.ProcessEnv; workDir?: string;
-}): Promise<{ projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string;
+type ProductionShotList = { projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string; sourceRevision?: string;
   approvedSourceRepair?: ApprovedSourceRepairDescriptor;
   sceneArchiveSha256?: string;
   shots: Array<{ shotId: string; durationSec: number; prompt: string; fields: JsonRecord; promptSha256: string;
-    sceneReference?: PromptContract["sceneReference"]; happyWanReferenceImages?: HappyWanReference[] }> }> {
-  const source = await sourceForShot(input.app, input.scope, input.projectId, null, input.workDir ?? archiveWorkDir(input.env), input.env, "archive-read");
-  const seen = new Set<string>();
+    sceneReference?: PromptContract["sceneReference"]; happyWanReferenceImages?: HappyWanReference[] }> };
+
+export async function listProductionShots(input: ProductionReadInput): Promise<ProductionShotList> {
+  return (await openProductionShotList(input)).production;
+}
+
+/** One request only. The closure is not part of the serialized shot list. */
+export async function openProductionShotList(input: ProductionReadInput) {
+  const snapshot = await productionSnapshot(input, "archive-read");
+  const shared = (input.env ?? process.env).EDIT_TEST_SHARED_READS !== "0";
+  const sources = new Map<string, Source>();
   const shots = [];
-  for (const shot of source.prompts.shots as JsonRecord[]) {
-    if (typeof shot.shotId !== "string" || !shot.shotId || seen.has(shot.shotId) || shot.degraded === true
+  for (const shot of snapshot.shots) {
+    if (typeof shot.shotId !== "string" || !shot.shotId || shot.degraded === true
       || typeof shot.prompt !== "string" || !shot.prompt.trim() || typeof shot.durationSec !== "number"
       || !Number.isInteger(shot.durationSec) || shot.durationSec <= 0) fail("SOURCE_INVALID", "预生产镜头标识、时长或完整内容无效");
-    seen.add(shot.shotId);
-    let current = source;
-    if (source.happyWanReferenceImages && shot !== source.shot) {
-      current = await sourceForShot(input.app, input.scope, input.projectId, shot.shotId,
-        input.workDir ?? archiveWorkDir(input.env), input.env, "archive-read");
-      if (current.row.id !== source.row.id || current.row.output_sha256 !== source.row.output_sha256
-        || current.promptsHash !== source.promptsHash || !current.happyWanReferenceImages) {
-        fail("SOURCE_CHANGED", "获取逐镜图片清单时来源或模型发生变化");
-      }
+    const view = !shared && sources.size ? await productionSnapshot(input, "archive-read") : snapshot;
+    if (view.revision.sourceRevision !== snapshot.revision.sourceRevision) fail("SOURCE_CHANGED", "获取逐镜图片清单时来源发生变化");
+    const current = await view.forShot(shot.shotId);
+    if (sources.size && Boolean(sources.values().next().value!.happyWanReferenceImages) !== Boolean(current.happyWanReferenceImages)) {
+      fail("SOURCE_CHANGED", "获取逐镜图片清单时模型发生变化");
     }
+    sources.set(shot.shotId, current);
     shots.push({ shotId: shot.shotId, durationSec: shot.durationSec, prompt: shot.prompt,
       fields: record(shot.fields, "镜头字段缺失"), promptSha256: renderSha256(shot.prompt),
       ...(current.promptContract?.sceneReference ? { sceneReference: current.promptContract.sceneReference } : {}),
       ...(current.happyWanReferenceImages?.length ? { happyWanReferenceImages: current.happyWanReferenceImages } : {}) });
   }
-  return { projectId: input.projectId, sourceStageRunId: source.row.id, sourceAttempt: source.row.attempt, promptsSha256: source.promptsHash, shots,
+  const latest = await productionSourceRevision(input);
+  if (latest.sourceRevision !== snapshot.revision.sourceRevision) fail("SOURCE_CHANGED", "读取镜头清单期间预生产来源发生变化");
+  const source = sources.values().next().value!;
+  const production: ProductionShotList = { projectId: input.projectId, sourceStageRunId: source.row.id, sourceAttempt: source.row.attempt,
+    promptsSha256: source.promptsHash, shots, ...(shared ? { sourceRevision: latest.sourceRevision } : {}),
     ...(typeof source.prompts.sceneArchiveSha256 === "string" ? { sceneArchiveSha256: source.prompts.sceneArchiveSha256 } : {}),
     ...(source.approvedSourceRepair ? { approvedSourceRepair: { ...source.approvedSourceRepair } } : {}) };
+  return { production, status: async (shotId: string) => {
+    if (!shared) return productionG8Status({ ...input, shotId });
+    const verified = sources.get(shotId);
+    if (!verified) fail("SHOT_NOT_FOUND", "镜头不在当前已核验清单");
+    return verified.promptContract ? currentG8Status({ ...input, shotId }, verified) : { contract: null, ticket: null };
+  } };
 }
 
 function signature(payload: TokenPayload, env: NodeJS.ProcessEnv): string {
@@ -862,6 +1004,10 @@ export async function productionG8Status(input: { app: AppPool; scope: Scope; pr
   const env = input.env ?? process.env;
   if (loadPipelineFeatureFlags(env).promptContract !== "enforce") return { contract: null, ticket: null };
   const source = await sourceForShot(input.app, input.scope, input.projectId, input.shotId, input.workDir ?? archiveWorkDir(env), env, "archive-read");
+  return currentG8Status(input, source);
+}
+
+async function currentG8Status(input: ProductionReadInput & { shotId: string }, source: Source) {
   const request = source.promptContract!.request;
   const contract = { modelId: request.modelId, aspectRatio: String(request.parameters.aspect_ratio),
     resolution: String(request.parameters.resolution), generateAudio: request.parameters.generate_audio === true };

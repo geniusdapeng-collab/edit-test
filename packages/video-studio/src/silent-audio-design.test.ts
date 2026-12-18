@@ -36,7 +36,7 @@ function fixture(content: string | null | ((text: string) => string)) {
   const audioDesign = new AudioDesignAgent({ llmMaxTokens: 8000 });
   audioDesign._getLLMEngine = () => engine;
   const saveCheckpoint = vi.fn(async () => undefined);
-  const review = vi.fn(async () => ({ timing: 1 }));
+  const review = vi.fn(async () => ({ timing: 1, review: { issues: [] } }));
   const phase = new Phase2VisualAudio({
     agents: { audioDesign, continuityReview: { process: review },
       visualLanguage: { process: async (shots: unknown[]) => ({ shots, timing: 1 }) } },
@@ -123,8 +123,9 @@ describe("silent object film audio design", () => {
 
   it("isolates concurrent batches sharing an agent and keeps incompatible routes untouched", async () => {
     const dispose = install();
-    const { fetchImpl, phase } = fixture(message =>
-      JSON.stringify({ shots: [design(message.includes("镜-A") ? "镜-A" : "镜-B")] }));
+    const { fetchImpl, phase } = fixture(message => JSON.stringify({
+      shots: message.includes("镜-03") ? rows : [design(message.includes("镜-A") ? "镜-A" : "镜-B")],
+    }));
     try {
       const results = await Promise.all(["镜-A", "镜-B"].map(id => run(makeState([id]), phase)));
       expect(results).toMatchObject([{ shots: [design("镜-A")] }, { shots: [design("镜-B")] }]);

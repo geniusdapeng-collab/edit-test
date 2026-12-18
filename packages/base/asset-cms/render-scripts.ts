@@ -8,6 +8,7 @@
  *  - 一切写入经 workdata 安全网关落五元事件（D16：业务行与事件同一 COMMIT）
  */
 import type pg from "pg";
+import { isDeepStrictEqual } from "node:util";
 import { gatewayAppendOnClient } from "../workdata/gateway.js";
 
 interface Scope { tenantId: string; workspaceId: string }
@@ -35,7 +36,7 @@ export interface RenderScriptRow {
 
 export class RenderScriptError extends Error {
   constructor(
-    public readonly code: "NOT_FOUND" | "NOT_DRAFT",
+    public readonly code: "NOT_FOUND" | "NOT_DRAFT" | "STALE_REVISION" | "RECOMPILE_REQUIRED",
     message: string,
   ) {
     super(message);
@@ -126,6 +127,7 @@ export async function newVersion(
   scriptKey: string,
   input: {
     md: string;
+    expectedVersion?: number;
     fields?: Record<string, unknown>;
     charCheck?: Record<string, unknown>;
     /** 与 parent_version 的 diff 摘要（工作台展示用） */
@@ -139,12 +141,28 @@ export async function newVersion(
     await client.query("BEGIN");
     await client.query("SELECT set_config('app.workspace_id', $1, true)", [scope.workspaceId]);
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [scope.tenantId]); // D16：append_event_insert 双 GUC 校验要求
+    // Serialize the read and insert, including the case where another writer just added a new head.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",
+      [JSON.stringify(["render-script", scope.tenantId, scope.workspaceId, scriptKey])]);
     const cur = await client.query<RenderScriptRow>(
       `SELECT * FROM render_scripts WHERE workspace_id=$1 AND script_key=$2 ORDER BY version DESC LIMIT 1`,
       [scope.workspaceId, scriptKey],
     );
     const head = cur.rows[0];
     if (!head) throw new RenderScriptError("NOT_FOUND", `渲染脚本 ${scriptKey} 不存在，须先 create`);
+    if (input.expectedVersion !== undefined && input.expectedVersion !== head.version) {
+      throw new RenderScriptError("STALE_REVISION", `稿件已更新至第 ${head.version} 版，请先对照最新版本再保存`);
+    }
+    if (!input.md.trim()) throw new RenderScriptError("NOT_DRAFT", "工作稿正文不能为空");
+    // Unverified browser edits may not inherit structured values or an old approval.
+    // Preserve legacy text-only chains. The parent remains available for comparison.
+    const changed = head.md !== input.md;
+    const structured = Object.keys(head.fields).length > 0;
+    const fieldChange = input.fields !== undefined && !isDeepStrictEqual(input.fields, head.fields);
+    const requiresRecompile = head.char_check.requiresRecompile === true || fieldChange
+      || (changed && (structured || input.expectedVersion !== undefined));
+    const fields = requiresRecompile ? {} : head.fields;
+    const snapshot = { charCount: input.md.length, measured: "markdown", requiresRecompile };
     const version = head.version + 1;
     const id = `${scriptKey}-v${version}`;
     const ins = await client.query<RenderScriptRow>(
@@ -155,7 +173,7 @@ export async function newVersion(
        RETURNING *`,
       [
         id, scope.workspaceId, head.project_id, head.shot_id, scriptKey, version, head.version,
-        input.md, JSON.stringify(input.fields ?? head.fields), JSON.stringify(input.charCheck ?? {}),
+        input.md, JSON.stringify(fields), JSON.stringify(snapshot),
         input.diffSummary, input.by,
       ],
     );
@@ -199,6 +217,9 @@ export async function approve(
     );
     const row = cur.rows[0];
     if (!row) throw new RenderScriptError("NOT_FOUND", `渲染脚本 ${scriptKey} v${version} 不存在`);
+    if (row.char_check.requiresRecompile === true) {
+      throw new RenderScriptError("RECOMPILE_REQUIRED", "工作稿已与原字段分离，请先重编并重新预生产");
+    }
     if (row.status !== "draft") {
       throw new RenderScriptError("NOT_DRAFT", `仅 draft 可审批（当前 ${row.status}）；版本即审批对象，须对新版本重新过 G8`);
     }
@@ -263,6 +284,9 @@ export async function systemAutoApprove(
     );
     const row = cur.rows[0];
     if (!row) throw new RenderScriptError("NOT_FOUND", `渲染脚本 ${scriptKey} v${version} 不存在`);
+    if (row.char_check.requiresRecompile === true) {
+      throw new RenderScriptError("RECOMPILE_REQUIRED", "工作稿已与原字段分离，请先重编并重新预生产");
+    }
     if (row.status !== "draft") {
       throw new RenderScriptError("NOT_DRAFT", `仅 draft 可自动裁决（当前 ${row.status}）`);
     }

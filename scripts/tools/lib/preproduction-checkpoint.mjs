@@ -230,10 +230,15 @@ function checkReportOriginals(output, gateDir) {
   check(Array.isArray(reviewed) && reviewed.length && Array.isArray(quality.contracts)
     && quality.contracts.length === reviewed.length && Array.isArray(g6.promptContract)
     && g6.promptContract.length === reviewed.length);
+  const ids = quality.contracts.map(ref => ref.shotId);
+  check(new Set(ids).size === ids.length);
+  const orderedProof = quality.orderedShotIds !== undefined || quality.sha256.order !== undefined;
+  if (orderedProof) check(isDeepStrictEqual(quality.orderedShotIds, ids) && quality.sha256.order === fingerprint(ids));
   for (const [i, ref] of quality.contracts.entries()) {
     const card = reviewed[i];
     check(id(ref.shotId) && (card.shotId ?? card.shot_id) === ref.shotId
-      && ref.path === join(qualityDir, "prompt-contract-" + ref.shotId.slice(0, 120) + ".json")
+      && (ref.path === join(qualityDir, "prompt-contract-" + ref.shotId + ".json")
+        || !orderedProof && ref.path === join(qualityDir, "prompt-contract-" + ref.shotId.slice(0, 120) + ".json"))
       && isDeepStrictEqual(pinnedJson(ref.path, ref.sha256), ref.contract)
       && ref.contract.shotId === ref.shotId && ref.contract.prompt === card.prompt);
   }
