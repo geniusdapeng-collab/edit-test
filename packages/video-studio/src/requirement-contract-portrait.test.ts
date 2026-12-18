@@ -545,6 +545,35 @@ describe("G3 portrait native Chat JSON", () => {
 });
 
 describe("portrait risk assessment using pinned Responses", () => {
+  it.each(["truncated", "duplicate", "missing"])("requests constraints first, then rejects a second incomplete %s report", async kind => {
+    vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const missing = JSON.stringify({ technicalRisks: risk.technicalRisks, mitigationSuggestions: risk.mitigationSuggestions });
+    const first = kind === "truncated" ? '{"businessConstraints":["PRIVATE"'
+      : kind === "duplicate" ? '{"businessConstraints":["PRIVATE"],' + JSON.stringify(risk).slice(1) : missing;
+    const wire = nativeAgent(f, "risk", { text: first }, { text: missing });
+    await expect(f.run()).rejects.toMatchObject({ details: { path: "RiskAssessor response/businessConstraints", keyword: "required" } });
+    expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
+    for (const i of [0, 1]) {
+      const text = wire.body(i).input;
+      expect(text).toContain("先写 businessConstraints");
+      expect(text).toContain('【本次数据实例格式】\n{"businessConstraints":');
+      expect(text).not.toContain("PRIVATE");
+      expect(text).toContain(f.input._originalStoryText);
+    }
+    if (kind === "missing") expect(wire.body(1).input).toContain("RiskAssessor response/businessConstraints");
+  });
+
+  it("accepts only the new measured risk content after missing mandatory constraints", async () => {
+    vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const missing = { technicalRisks: risk.technicalRisks, mitigationSuggestions: ["旧建议不能回填"] };
+    const wire = nativeAgent(f, "risk", { text: JSON.stringify(missing) }, { text: JSON.stringify(risk) });
+    await expect(f.run()).resolves.toMatchObject({ riskAssessment: risk });
+    expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(wire.body(1).input).not.toContain("旧建议不能回填");
+  });
+
   it("measures both distinct requests, corrects after the final story, keeps the original high risk", async () => {
     vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
     const f = fixture();
