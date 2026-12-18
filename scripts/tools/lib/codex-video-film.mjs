@@ -252,7 +252,9 @@ function prepareCover(job, profile, planFile, layerFile) {
   if (!layer) return ["--cover-plan", snapshot];
   const image = join(job, "film-cover-title-" + expected + ".png");
   prepareFile(image, layer);
-  return ["--cover-plan", snapshot, "--cover-title-layer", image];
+  // Film's default landmark layout requires a portrait inset. An overlay
+  // uses the opening shot itself and forbids that additional layer.
+  return ["--cover-plan", snapshot, "--cover-title-layer", image, "--cover-hero", "subject"];
 }
 
 function child({ command, args, root, env, logFile, input }) {

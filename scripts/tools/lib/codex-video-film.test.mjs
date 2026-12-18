@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { parseCoverPlan } from "../../../packages/video-studio/src/cover-design.ts";
 import { continueNativeFilm, readFilmContinuation, verifyStudioHandoff } from "./codex-video-film.mjs";
 import { filmCoverProof } from "./film-cover-proof.mjs";
 import { admitFilmBudget } from "./codex-video-film-admission.mjs";
@@ -159,6 +160,7 @@ test("same-run native narrative continuation binds manifest, duration and canoni
   assert.equal(done.delivered, true);
   assert.equal(done.delivery.durationSeconds, 18.6);
   assert.equal(done.delivery.coverMode, "prepend");
+  assert.ok(!f.args[0].includes("--cover-hero"));
   assert.equal(done.delivery.coverVerified, true);
   assert.equal(done.shotlistSha256, fileHash(f.shotlistPath));
   assert.equal(f.args.length, 1);
@@ -174,6 +176,7 @@ test("marketing continuation honors frozen 25 fps, native audio and both subtitl
   assert.equal(done.state, "finished");
   assert.equal(done.delivery.coverMode, "standalone");
   const argv = f.args[0];
+  assert.ok(!argv.includes("--cover-hero"));
   for (const [key, value] of [["--route-kind", "marketing"], ["--fps", "25"], ["--native-audio", "1"],
     ["--subtitle-mode", "both"], ["--subtitle-persistent-text", profile.persistentSubtitleText]]) {
     assert.equal(argv[argv.indexOf(key) + 1], value);
@@ -222,6 +225,22 @@ test("[CoverAgent] an explicit clean-master exception is honored only from the f
   assert.equal((await readFilmContinuation(other.input)).errorCode, "DELIVERY_COVER_UNVERIFIED");
   put(join(other.job, "system-shotlist.json"), JSON.parse(readFileSync(f.shotlistPath)));
   assert.equal((await readFilmContinuation(other.input)).errorCode, "DELIVERY_SOURCE_CHANGED");
+});
+
+test("[CoverAgent] an overlay selects a native layout that accepts the frozen plan without a portrait inset", async t => {
+  const f = fixture(t, { profile: { ...profile, openWithCover: true, coverIntroSeconds: 1.2 }, layer: true });
+  await continueNativeFilm(f.input);
+  const [argv] = f.args;
+  const hero = argv.includes("--cover-hero") ? argv[argv.indexOf("--cover-hero") + 1] : "landmark";
+  const plan = readFileSync(argv[argv.indexOf("--cover-plan") + 1], "utf8");
+  const { shots, metadata } = JSON.parse(readFileSync(argv[argv.indexOf("--shots") + 1]));
+  const parsed = parseCoverPlan(plan, { shots, platform: metadata.platform,
+    archetype: hero === "subject" ? "subject-led" : "person-led" });
+  assert.equal(hero, "subject");
+  assert.equal(parsed.person.enabled, false);
+  assert.equal(parsed.background.shotId, shots[0].shotId);
+  assert.equal(parsed.background.atSec, 0);
+  assert.equal(parsed.titleLayerSha256, fileHash(argv[argv.indexOf("--cover-title-layer") + 1]));
 });
 
 test("[CoverAgent] overlay keeps the exact contract duration and freezes the matching title layer", async t => {

@@ -17,7 +17,7 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { bindPortraitFusionAliases, portraitRepairAliases, projectPortraitFusionAliases } from "./portrait-fusion-aliases.js";
+import { bindPortraitFusionAliases, portraitRepairAliases, portraitRepairScope, projectPortraitFusionAliases } from "./portrait-fusion-aliases.js";
 import { checkFusedVoiceovers, fusionVoiceovers } from "./fusion-voiceover.js";
 import { bindFusionStop, bindSingleShotFusion } from "./single-shot-fusion.js";
 import { DESIGN_VERSION, designContext, designControls, runVerifiedDesign } from "./design-evidence.js";
@@ -558,14 +558,44 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         aliases.set(camel, snake);
       }
       const canonical = (key: unknown) => typeof key === "string" ? aliases.get(key.replace(/^(?:fields|shot)\./u, "")) : undefined;
+      const repairScope = (shot: unknown) => {
+        const policy = durationProjectionOptions({});
+        if (!policy.frozenSegments && spokenDirection(policy)?.narration
+          && policy.narrativeTiming instanceof NarrativePortraitTiming && policy.narrativeTiming.controlled
+          && screenplayVoiceovers()) return portraitRepairScope(shot, canonical);
+      };
+      for (const proto of [repair, batchProto]) {
+        if (!proto || typeof proto.repair !== "function") continue;
+        const run = proto.repair;
+        proto.repair = function(this: Record<string, unknown>, shot: unknown, report: unknown, ...args: unknown[]) {
+          const scope = repairScope(shot);
+          if (!scope) return Reflect.apply(run, this, [shot, report, ...args]);
+          const receiver = Object.create(this);
+          // Optional PRD prefixes are generated outside the issue list. Apply
+          // them only to writable fields, never to the selected scene or cast.
+          const align = this._alignWithPrd;
+          if (proto === repair && typeof align === "function") {
+            receiver._alignWithPrd = (target: Record<string, unknown>, ...rest: unknown[]) => {
+              const copy = { ...target };
+              const actions = Reflect.apply(align, receiver, [copy, ...rest]);
+              return actions.filter((action: { fieldEn: string }) => {
+                if (!scope.writable(action.fieldEn)) return false;
+                target[action.fieldEn] = copy[action.fieldEn];
+                return true;
+              });
+            };
+          }
+          return Reflect.apply(run, receiver, [shot, scope.view(report), ...args]);
+        };
+        restores.push(() => { proto.repair = run; });
+      }
       batchProto._repairBatch = async function (this: Record<string, unknown>, ...args: unknown[]) {
         const engine = this.llm as { reason?: (...input: unknown[]) => unknown } | undefined;
         const reason = engine?.reason, requested = args[2];
         if (typeof reason !== "function" || !Array.isArray(requested)) return Reflect.apply(original, this, args);
-        const policy = durationProjectionOptions({});
-        const sync = !policy.frozenSegments && spokenDirection(policy)?.narration
-          && policy.narrativeTiming instanceof NarrativePortraitTiming && policy.narrativeTiming.controlled
-          && screenplayVoiceovers() ? portraitRepairAliases(args[0], requested) : undefined;
+        const scope = repairScope(args[0]);
+        if (scope && requested.some(key => !scope.writable(key))) throw new Error("PRD_FIELD_REPAIR_SCOPE");
+        const sync = scope ? portraitRepairAliases(args[0], requested) : undefined;
         const allowed = new Set(requested.map(canonical));
         const normalizedPaths = new Set<string>();
         // runAll 并行复用同一修复器。每批单独绑定接收者，保留上层审核和原生超时、截断、动作记录。
@@ -581,7 +611,8 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
           let changed = !isPlainObject(fields);
           for (const [key, value] of Object.entries(isPlainObject(fields) ? fields : {})) {
             const field = canonical(key);
-            if (!field || !allowed.has(field) || conflicts.has(field)) { changed = true; continue; }
+            if (!field || !allowed.has(field) || conflicts.has(field)
+              || (scope && (typeof value !== "string" || !value.trim()))) { changed = true; continue; }
             if (key.includes(".")) normalizedPaths.add(field);
             const prior = accepted.get(field);
             if (prior) {
@@ -764,7 +795,8 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
             logs: Array.isArray(result?.logs) ? result.logs : []
           };
         } catch (err) {
-          log("[vendor-compat] 字段质检未完成，保留首个异常，禁止按空报告放行");
+          const code = err instanceof Error && /^(PRD_FIELD_REPAIR_SCOPE|FUSION_ALIAS_UNVERIFIED|FIELD_QUALITY_[A-Z_]+)(?:$|:)/u.exec(err.message)?.[1];
+          log("[vendor-compat] 字段质检未完成，保留首个异常，禁止按空报告放行 " + (code || "FIELD_QUALITY_EXCEPTION"));
           throw new Error("FIELD_QUALITY_CHECK_FAILED: " + (shotId ?? "unknown"), { cause: err });
         }
       };

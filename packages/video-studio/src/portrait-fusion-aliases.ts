@@ -1,3 +1,5 @@
+import { currentRequirementMetadata } from "./requirement-contract-bridge.js";
+import { resolveControls, type ShotControlPlan } from "./shot-controls.js";
 import { isDeepStrictEqual } from "node:util";
 import { nativeFieldRepairSynchronizer } from "./native-field-repair-sync.js";
 import type { FusionVoiceovers } from "./fusion-voiceover.js";
@@ -138,4 +140,38 @@ export function projectPortraitFusionAliases(merged: Row[], previous: Row[]): Ro
  * parser and action log for this exact batch before updating sibling fields. */
 export function portraitRepairAliases(shot: unknown, requested: unknown) {
   return nativeFieldRepairSynchronizer(shot, requested, keys);
+}
+
+/** A semantic issue is diagnostic evidence, not an arbitrary field path.
+ * Build a separate view for native rule and model writes only. The check
+ * report, severity, recheck, and the final gates continue to see the originals. */
+export function portraitRepairScope(shot: unknown, canonical: (key: unknown) => string | undefined) {
+  const plan = currentRequirementMetadata()?.shotControlPlan as ShotControlPlan | undefined;
+  requireMatch(plan && row(shot) && typeof shot.shotId === "string", "repair-source");
+  const control = plan.shots.find(s => s.shotId === shot.shotId);
+  requireMatch(control && (shot.shot_id === undefined || shot.shot_id === control.shotId)
+    && shot.duration === control.duration, "repair-shot");
+  if (control.speech !== "voiceover") return;
+  const resolved = resolveControls(plan);
+  const target = resolved.shots.find(s => s.shotId === control.shotId);
+  requireMatch(target && !resolved.issues.length, "repair-plan");
+  const held = new Set(["constraint", "portraits", ...Object.keys(target.fields)]);
+  const writable = (key: string) => keys.includes(key) && !held.has(key);
+  return {
+    writable,
+    view(report: unknown) {
+      requireMatch(row(report) && Array.isArray(report.issues), "repair-report");
+      const issues = report.issues.flatMap(issue => {
+        requireMatch(row(issue), "repair-issue");
+        const raw = issue.fieldEn;
+        const names: unknown[] = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,，、]/u) : [];
+        if (!names.length || names.length > keys.length) return [];
+        const fields = names.map(name => typeof name === "string" ? canonical(name.trim()) : undefined);
+        // Never infer a writable subset from an ambiguous or nested path.
+        if (fields.some(name => !name || !keys.includes(name))) return [];
+        return [...new Set(fields as string[])].filter(writable).map(fieldEn => ({ ...issue, fieldEn }));
+      });
+      return { ...report, issues };
+    },
+  };
 }
