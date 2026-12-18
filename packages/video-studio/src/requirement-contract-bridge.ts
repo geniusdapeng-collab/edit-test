@@ -24,6 +24,7 @@ import {
 import type { PrdAuthority } from "./prd-authority.js";
 import { containsPortraitExample, portraitDiscoveryOutput, portraitSceneOutput, unwrapPortraitRiskText } from "./requirement-portrait-discovery.js";
 import { constrainSceneControls, narrativeShotControls, sceneControlInstructions, verifySceneControls } from "./narrative-shot-controls.js";
+import { resolveControls, type ControlShot, type ShotControlPlan } from "./shot-controls.js";
 
 type Method = (this: RequirementRecord, ...args: unknown[]) => unknown;
 interface SceneWireEvidence {
@@ -154,6 +155,43 @@ function portraitDiscoveryContext(scope: Scope, cast: RequirementCast, input: un
       + "。在每个场景的目的、道具、动作、风险和视听手法中逐项核对造型、朝向与可见范围。"
       + "动作描述只引用当前造型中实际存在的物件，不能按职业另配服装。以动作契约为准，不能依靠后续建议更正矛盾。" : "")
     + "\n";
+}
+
+/** Resolve inheritance and local overrides before showing either writer a
+ * shot. Never serialize the plan, its unused layers or the full field set. */
+function portraitCutDirections(plan: ShotControlPlan, controls: ControlShot[]) {
+  const resolved = resolveControls(plan);
+  if (resolved.issues.length || resolved.shots.length !== controls.length) {
+    throw new RequirementContractError("CONTROL_INPUT", "无法核对本次精控视听要求");
+  }
+  const rows = controls.map((shot, i) => {
+    const selected = resolved.shots[i]!;
+    if (selected.shotId !== shot.shotId) throw new RequirementContractError("CONTROL_INPUT", "精控视听要求与镜号不符");
+    const { composition, camera_movement, lighting, depth_of_field, color_palette, transition, audio, director_instruction } = selected.fields;
+    const visual = { shotId: shot.shotId, composition, camera_movement, lighting, depth_of_field, color_palette, transition };
+    // The slot table already lists voice separately. Retain the original
+    // sound text unless a control layer or timed sound changes its contents.
+    const sound = shot.sound && !shot.overrides?.audio && !shot.events?.some(event => event.sound) ? shot.sound : audio;
+    return {
+      visual,
+      scene: { ...shot, purpose: director_instruction, sound },
+      reference: { ...visual, scene: shot.scene, action: shot.action, speech: shot.speech, audio },
+    };
+  });
+  const limits = "各镜只用本镜原文和已选手法，不补写时点、次数或切点，不把局部选择推及其他镜头。"
+    + "镜内发声窗只约束人声，现场声按本镜原有声源和同步点处理。原片禁字与后期字幕分开核对。"
+    + "不增删后期字幕、片名、封面或配乐要求，不把后期内容写进原片或当作发声依据。";
+  return {
+    scenes: rows.map(row => row.scene),
+    scene: "\n\n【精控场景核对】\n" + JSON.stringify(rows.map(row => row.visual))
+      + "\npurpose 不另排发声时点。只写本镜可见画面、叙事作用和已有声源、原句。"
+      + "发声窗口只认本镜 sound 明示的起止，需引用时逐字照录，保留小数，不取整、不换算、不从动作或镜长推算。"
+      + "voiceover 是画外旁白，不写人物开口、对口型或说出旁白。动作只描述画面中实际发生的事。" + limits,
+    reference: "\n\n【逐镜视听依据】\n" + JSON.stringify(rows.map(row => row.reference))
+      + "\nstyleReferences 每条点明对应的 shotId，只说明已有摄影、剪辑或声音选择如何服务该镜画面。"
+      + "剪辑只按既定镜序描述衔接。光向、景深、运镜、转场和声源没有明示就不指定，不得推及全片或所有空镜。"
+      + "不提出后期方案，不另写交付要求。" + limits,
+  };
 }
 
 function narrativeScenePrompt(prompt: string, original: unknown, controlled: boolean): string {
@@ -508,6 +546,8 @@ export function installRequirementContractBridge(
         !== controls.reduce((sum, shot) => sum + shot.duration, 0)) {
         throw new RequirementContractError("CONTROL_SHOT_DURATION", "精控镜长之和与本次 G2 不一致");
       }
+      const cuts = portrait && controls
+        ? portraitCutDirections(scope.metadata.shotControlPlan as ShotControlPlan, controls) : undefined;
       const brief = scope.authority && scope.metadata.brief !== undefined
         ? requirementRecord(scope.metadata.brief, "冻结客户 Brief") : {};
       const techniqueOnly = typeof brief.requirements === "string"
@@ -605,7 +645,8 @@ export function installRequirementContractBridge(
                     || (prior && !(prior.success ? nativeChatJsonObjectRouteCurrent : nativeChatJsonSyntaxRouteCurrent)(portraitChat, prior)))) {
                     throw unverified("模型路由或原生校正证据已失效");
                   }
-                  const full = prompt + portraitDiscoveryOutput(name, fields, attemptFeedback);
+                  const full = prompt + (name === "reference" && cuts ? cuts.reference : "")
+                    + portraitDiscoveryOutput(name, fields, attemptFeedback);
                   const result = await Reflect.apply(reason, model, [full, nativeSchema, options]) as LLMReasonResult;
                   requireActiveScope();
                   // The vendor returns result.data even for a failed envelope.
@@ -863,7 +904,8 @@ export function installRequirementContractBridge(
               if (!slot) throw unverifiedScene();
               if (portrait) {
                 if (typeof args[0] !== "string") throw unverifiedScene();
-                args[0] += portraitSceneOutput(String(cast.characters[0]!.id), attemptFeedback, !!controls) + strictSceneJsonPresentation;
+                args[0] += (cuts?.scene ?? "") + portraitSceneOutput(String(cast.characters[0]!.id), attemptFeedback, !!controls)
+                  + strictSceneJsonPresentation;
               }
               if (portraitChat) {
                 // The native structured Chat adapter binds the measured completion
@@ -1047,7 +1089,7 @@ export function installRequirementContractBridge(
             if ([...instructions.matchAll(choice)].length !== 1) {
               throw new RequirementContractError("REQUIREMENT_VENDOR_UNAVAILABLE", "精控场景数量指令边界发生变化");
             }
-            instructions = instructions.replace(choice, () => sceneControlInstructions(controls));
+            instructions = instructions.replace(choice, () => sceneControlInstructions(cuts?.scenes ?? controls));
           }
           return (portrait || controls ? narrativeScenePrompt(prompt, original, !!controls) + (portrait ?? "") : prompt)
             + instructions

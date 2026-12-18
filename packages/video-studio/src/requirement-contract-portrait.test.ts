@@ -88,9 +88,10 @@ describe("G3 portrait narrative discovery", () => {
       productionContract: { ...f.scene.opening.productionContract, actions: [{ actorId: cast ? f.metadata.brief.character : "$scene",
         description: "此处用于核对本次场景的动作" }] },
     }));
-    Object.assign(f.metadata, { shotControlPlan: { version: 1, shots } });
+    const plan = { version: 1, shots };
+    Object.assign(f.metadata, { shotControlPlan: plan });
     Object.assign(f.scene, { opening: nodes[0], scenes: nodes.slice(1, 3), ending: nodes[3], sceneCount: nodes.length });
-    return { ...f, shots, nodes };
+    return { ...f, shots, nodes, plan };
   };
 
   it("binds variable cuts in G3 and leaves concurrent automatic allocation unchanged", async () => {
@@ -104,6 +105,75 @@ describe("G3 portrait narrative discovery", () => {
     expect(fixed).not.toMatch(/自行决定开场|根据叙事自行决定|按实际叙事决定长度|climax 场景时长/);
     expect(right.prompts[1]).toContain("根据叙事自行决定");
     expect(right.prompts[1]).not.toContain("Cut-8");
+    expect(right.prompts.join("")).not.toContain("【逐镜视听依据】");
+    expect(right.prompts.join("")).not.toContain("【精控场景核对】");
+  });
+
+  it("keeps exact voice windows and the effective shot-specific techniques at both writing boundaries", async () => {
+    const f = controlled();
+    const window = "镜内发声窗为0.6至3.25秒。先听溪水。";
+    Object.assign(f.shots[0]!, { line: "听，水来了。", speech: "voiceover", voice: "画外叙述",
+      sound: window, framing: "低机位近景", camera: "固定机位", lighting: "右侧漫射光",
+      overrides: { depth_of_field: "溪石清晰", transition: "顺水声直切", negative: "不对外附加此项" } });
+    Object.assign(f.shots[1]!, { lighting: "旧光向", sound: "旧声场",
+      overrides: { lighting: "正面柔光", audio: "脚步声停下" } });
+    Object.assign(f.plan, { defaults: { depth_of_field: "深景深", makeup: "排除的妆造" },
+      scenes: { 林坡: { camera_movement: "短距离跟随" }, 未采用: { lighting: "未采用的光向" } } });
+    Object.assign(f.metadata.brief, { productionRequirements: { subtitleMode: "both", titleCard: false } });
+    const previous = structuredClone(f.metadata);
+    const result = await f.run();
+    expect(result.sceneStructure).toEqual(f.scene);
+    expect(result.referenceCases).toEqual(f.references);
+    expect(f.metadata).toEqual(previous);
+    expect(f.prompts).toHaveLength(4);
+    const scene = f.prompts[1]!, reference = f.prompts[3]!;
+    for (const prompt of [scene, reference]) {
+      expect(prompt).toContain(window);
+      expect(prompt).toContain("脚步声停下");
+      expect(prompt).toContain("右侧漫射光");
+      expect(prompt).toContain("正面柔光");
+      expect(prompt).toContain('"subtitleMode":"both"');
+      expect(prompt).not.toMatch(/旧光向|旧声场|排除的妆造|不对外附加此项|未采用的光向|fixture\.json|portraitReuseSha256/);
+      expect(prompt).not.toContain(pin);
+      expect(prompt).toContain("不增删后期");
+    }
+    expect(scene).toContain("听，水来了。");
+    expect(scene).toContain('"sound":"' + window + '"');
+    expect(scene.indexOf("【精控场景核对】")).toBeGreaterThan(scene.indexOf(f.input._originalStoryText));
+    expect(scene).toContain("purpose 不另排发声时点");
+    expect(scene).toContain("不取整");
+    expect(scene).toContain("不写人物开口");
+    expect(reference).toContain("每条点明对应的 shotId");
+    expect(reference).toContain("不得推及全片或所有空镜");
+    expect(reference).not.toContain("听，水来了。");
+    expect(reference.indexOf("【逐镜视听依据】")).toBeGreaterThan(reference.indexOf(f.input._originalStoryText));
+    const evidence = JSON.parse(reference.split("【逐镜视听依据】\n")[1]!.split("\n")[0]!);
+    expect(evidence.map((item: Row) => item.shotId)).toEqual(f.shots.map(s => s.shotId));
+    expect(evidence[0]).toEqual({ shotId: "Cut-10", composition: "低机位近景", camera_movement: "固定机位",
+      lighting: "右侧漫射光", depth_of_field: "溪石清晰", transition: "顺水声直切",
+      speech: "voiceover", audio: "画外叙述；" + window, scene: "林坡", action: "停步望向溪面" });
+    expect(evidence[1]).toMatchObject({ camera_movement: "短距离跟随", depth_of_field: "深景深",
+      lighting: "正面柔光", audio: "脚步声停下" });
+    expect(evidence[2]).not.toHaveProperty("lighting");
+    for (const i of [0, 2]) expect(f.prompts[i]).not.toContain("【逐镜视听依据】");
+  });
+
+  it("retains the same selected techniques on the single native reference correction", async () => {
+    const f = controlled();
+    Object.assign(f.shots[2]!, { events: [{ id: "cue", start: 0.6, end: 2.3, action: "停步望向溪面",
+      sound: "鞋底触地", focus: "焦点落在溪石", protectCut: true }] });
+    const reference = { ...f.references, styleReferences: ["Cut-8 焦点落在溪石", "Cut-8 以鞋底触地声衔接停步"] };
+    const raw = nativeAgent(f, "reference",
+      { text: JSON.stringify({ ...reference, PRIVATE_FIELD: "不可回显" }) }, { text: JSON.stringify(reference) });
+    await expect(f.run()).resolves.toMatchObject({ referenceCases: reference });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+    const inputs = [0, 1].map(i => raw.body(i).messages[1].content as string);
+    const views = inputs.map(input => input.split("【逐镜视听依据】\n")[1]!.split("\n")[0]!);
+    expect(views[1]).toBe(views[0]);
+    expect(JSON.parse(views[0]!)[2]).toMatchObject({ shotId: "Cut-8", transition: "不得早于2.3秒切出",
+      audio: "0.6至2.3秒 鞋底触地", depth_of_field: "0.6至2.3秒 焦点落在溪石" });
+    expect(inputs[1]).toContain("additionalProperties");
+    expect(inputs[1]).not.toMatch(/PRIVATE_FIELD|不可回显|protectCut|"events"/u);
   });
 
   it("keeps the controlled schema for non-portrait runs without enabling portrait-specific agents", async () => {
@@ -113,6 +183,7 @@ describe("G3 portrait narrative discovery", () => {
     expect(result.sceneStructure).toEqual(f.scene);
     expect(f.prompts[1]).toContain("逐镜精控已指定 4 镜");
     expect(f.prompts[1]).not.toContain("唯一生效造型");
+    expect(f.prompts.join("")).not.toMatch(/【精控场景核对】|【逐镜视听依据】/u);
     expect(f.prompts[2]).not.toContain("拆分为2-3个连续特写");
     expect(f.prompts[2]).toContain("Cut-10");
     expect(f.prompts[2]).toContain("不拆镜、不合镜");
@@ -129,6 +200,7 @@ describe("G3 portrait narrative discovery", () => {
     expect(result.sceneStructure).toEqual(JSON.parse(original));
     expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
     expect(raw.body(1).messages[1].content).toContain("上次场景与精控方案不一致");
+    for (const i of [0, 1]) expect(raw.body(i).messages[1].content).toContain("【精控场景核对】");
     expect(f.prompts[1]).toContain(original);
   });
 
@@ -252,7 +324,7 @@ describe("G3 portrait narrative discovery", () => {
 });
 
 type Reply = { text: string; id?: string; status?: number; finish?: string; refusal?: string; total?: number };
-function nativeAgent(f: ReturnType<typeof fixture>, name: "audience" | "scene" | "risk", ...replies: Reply[]) {
+function nativeAgent(f: ReturnType<typeof fixture>, name: "audience" | "scene" | "risk" | "reference", ...replies: Reply[]) {
   // Exercise the real adapter, parser, accounting and JSON Chat request with
   // an in-memory fetch implementation. No server, service account or sockets.
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
