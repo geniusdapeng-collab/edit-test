@@ -152,3 +152,36 @@ describe("Phase 3.5 progress and native engine health", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("心跳"));
   });
 });
+
+describe("complete field review responses", () => {
+  it("sends a parseable example and preserves all native criteria and the actual card", async () => {
+    const { run, state } = phase();
+    Object.assign(state.shots[0]!, { action: "知道原文中的引号不会被替换", scene: "原文里的输出 JSON 格式：" });
+    answer(10, { issues: [] });
+    const result = run();
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(result).resolves.toMatchObject({ success: true });
+    expect(reason).toHaveBeenCalledOnce();
+    const [source, options] = reason.mock.calls[0]!;
+    expect(source).toContain("原文里的输出 JSON 格式：");
+    expect(source).toContain("知道原文中的引号不会被替换");
+    expect(options).toMatchObject({ forceJson: true, temperature: 0.5 });
+    const instructions: string = options.systemPrompt;
+    expect(instructions.match(/^\d+\. /gm)).toHaveLength(10);
+    expect(instructions).not.toContain('"field_en","field_cn"');
+    const instance = JSON.parse(instructions.split("\n").find(line => line.startsWith('{"issues":'))!);
+    expect(instance.issues[0]).toMatchObject({ field_en: "lighting", issue_type: "conflict", severity: "major" });
+  });
+  it.each([
+    'prefix {"issues":[]} suffix', '{"issues":[],"issues":[]}', '{"issues":[],"verdict":"accepted"}',
+    '{"issues":[{"field_en":"lighting","severity":"major","description":"__示例__"}]}',
+    '{"issues":[{"field_en":"lighting","severity":["major"]}]}', '{"issues":[{"severity":"major"}]}',
+    '{"issues":[{"field_en":"lighting","severity":"fatal","severity":"minor"}]}',
+  ])("does not use a partial, ambiguous or copied report %s", async content => {
+    const { run, saveCheckpoint } = phase();
+    reason.mockResolvedValueOnce({ success: true, content });
+    await expect(run()).rejects.toMatchObject({ cause: { message: "FIELD_QUALITY_SEMANTIC_UNVERIFIED" } });
+    expect(saveCheckpoint).not.toHaveBeenCalled();
+    expect(reason).toHaveBeenCalledOnce();
+  });
+});

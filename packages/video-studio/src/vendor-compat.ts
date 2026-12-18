@@ -20,6 +20,7 @@ import { createRequire } from "node:module";
 import { bindPortraitFusionAliases, portraitRepairAliases, portraitRepairScope, projectPortraitFusionAliases } from "./portrait-fusion-aliases.js";
 import { checkFusedVoiceovers, fusionVoiceovers } from "./fusion-voiceover.js";
 import { bindFusionStop, bindSingleShotFusion } from "./single-shot-fusion.js";
+import { parseStrictSceneJsonObject } from "./scene-json-comma-recovery.js";
 import { DESIGN_VERSION, designContext, designControls, runVerifiedDesign } from "./design-evidence.js";
 import { bindMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
 import { marketingFusionRouteSha256 } from "./prd-authority-bridge.js";
@@ -470,6 +471,29 @@ function lostNoCastDeclaration(metadata: unknown, shot: unknown, proposed: unkno
   return !!description && objectText(pending[1]!.replace(/主角(?=）$)/u, "")) && objectText(description);
 }
 
+// Replace only the malformed native report template. The source shot, all
+// ten review criteria and the decision about actual issues stay with the checker.
+const fieldReportTemplate = 'issue_type 用 inconsistent|conflict|mediocre。只报告确实存在的问题，全过则返回 {"issues": []}。'
+  + '\n输出 JSON 格式：{"issues": [{"field_en","field_cn","severity":"fatal|major|minor","issue_type","description","suggestion"}]}';
+const fieldReportExample = { issues: [{ field_en: "lighting", field_cn: "灯光", severity: "major",
+  issue_type: "conflict", description: "__示例__场景与光源不一致", suggestion: "__示例__对应字段的替换原文" }] };
+function fieldReportOptions(input: unknown) {
+  if (!isPlainObject(input) || typeof input.systemPrompt !== "string" || input.systemPrompt.split(fieldReportTemplate).length !== 2) {
+    throw new Error("FIELD_QUALITY_TEMPLATE_UNVERIFIED");
+  }
+  const contract = [
+    "按以上十项逐一核对本镜，报告每个实际问题，不能以检查清单或样例代替结果。同一问题不因字段副本重复报告。",
+    "只输出一个完整 JSON 对象。唯一顶层键 issues 为数组，只有确实无问题时才返回空数组。",
+    "每项写一个对象。field_en 填本镜的单个字段英文名，field_cn 填中文名。severity 必须单选 fatal、major、minor。",
+    "issue_type 单选 inconsistent、conflict、unprofessional，平庸度问题用 unprofessional。",
+    "用短句说明矛盾与可操作的修订，保留原稿身份、声源、时点和明确限制。不要添加未提供的道具。",
+    "只参考以下示例的键名和类型，按本镜独立判断字段、类别和严重程度，禁止复制示例文字。",
+    JSON.stringify(fieldReportExample),
+    "每项另起一行，成员和数组元素之间用英文逗号。正文引语用中文引号，检查引号和括号闭合，不加解释或代码围栏。",
+  ].join("\n");
+  return { ...input, forceJson: true, systemPrompt: input.systemPrompt.replace(fieldReportTemplate, () => contract) };
+}
+
 /**
  * 字段质检桥（Phase 3.5，2026-09-22 真机修复）
  *
@@ -785,15 +809,20 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
                 let received: unknown, cause: unknown;
                 const isolated = Object.create(native);
                 isolated.llm = { reason: async (...args: unknown[]) => {
-                  try { return received = await Reflect.apply(engine.reason, engine, args); }
-                  catch (error) { cause = error; throw error; }
+                  try {
+                    if (args.length !== 2 || typeof args[0] !== "string") throw new Error("FIELD_QUALITY_TEMPLATE_UNVERIFIED");
+                    return received = await Reflect.apply(engine.reason, engine, [args[0], fieldReportOptions(args[1])]);
+                  } catch (error) { cause = error; throw error; }
                 } };
                 const issues = await native.check.call(isolated, card);
                 const parsed = isPlainObject(received) && received.success === true && typeof received.content === "string"
-                  ? extractJson(received.content).data : null;
+                  ? parseStrictSceneJsonObject(received.content) : null;
                 if (!isPlainObject(parsed) || !Array.isArray(parsed.issues) || !Array.isArray(issues)
-                  || parsed.issues.length !== issues.length || parsed.issues.some(item => !isPlainObject(item)
-                    || !/^(fatal|major|minor)$/iu.test(String(item.severity)))) {
+                  || Object.keys(parsed).length !== 1 || parsed.issues.length !== issues.length
+                  || parsed.issues.some((item, i) => !isPlainObject(item)
+                    || typeof item.severity !== "string" || !/^(fatal|major|minor)$/iu.test(item.severity)
+                    || typeof item.field_en !== "string" || !item.field_en.trim() || item.field_en !== issues[i]?.fieldEn
+                    || issues[i]?.severity !== item.severity.toLowerCase() || JSON.stringify(item).includes("__示例__"))) {
                   throw new Error("FIELD_QUALITY_SEMANTIC_UNVERIFIED", { cause });
                 }
                 semantic = "checked";
