@@ -1,5 +1,6 @@
 import { lstatSync } from "node:fs";
 import { weekendUsage } from "./provider-budget-weekend.js";
+import type { UnallocatedOptions } from "./provider-budget-unallocated.js";
 import { openNarrativeCache, type NarrativeOptions } from "./provider-budget-narrative.js";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -37,6 +38,7 @@ interface GatewayOptions {
   finalWindow?: IncreaseOptions;
   renewal?: RenewalOptions;
   correction?: CorrectionOptions;
+  unallocated?: UnallocatedOptions;
   flashWeekendCst?: string;
   serializeText?: boolean;
   narrative?: NarrativeOptions;
@@ -283,6 +285,11 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
     (options.serializeText === true && textOnly && approvedMicroCny !== null), "BUDGET_TEXT_QUEUE_INVALID", 503);
   const serial = options.serializeText ? new SerialTextQueue(now) : undefined;
   const narrative = options.narrative;
+  if (options.unallocated !== undefined) {
+    check(options.unallocated && narrative && serial && !options.retainUnknownCostPath && !options.increase
+      && !options.allocation && !options.rebalance && !options.finalWindow && !options.renewal && !options.correction,
+    "BUDGET_UNALLOCATED_INVALID", 503);
+  }
   if (narrative !== undefined) {
     check(narrative && typeof narrative.scope === "string" && narrative.scope.split("/").length === 3
       && narrative.scope.split("/").every(safeTaskId) && safeHash(narrative.key)
@@ -532,8 +539,9 @@ export async function startProviderBudgetGateway(options: GatewayOptions) {
   try {
     journal = BudgetJournal.open(options.journalPath, port, options.task, scope, now, profile, approvedMicroCny, textOnly,
       options.retainUnknownCostPath, options.flashWeekendCst, options.increase, options.allocation, options.rebalance,
-      options.finalWindow, options.renewal, options.correction);
-    if (narrative) cache = openNarrativeCache(narrative, options.journalPath, journal, !!options.fetchImpl);
+      options.finalWindow, options.renewal, options.correction, options.unallocated && narrative
+        ? { options: options.unallocated, narrative, fixture: !!options.fetchImpl } : undefined);
+    if (narrative) cache = openNarrativeCache(narrative, options.journalPath, journal, !!options.fetchImpl, !!options.unallocated);
   } catch (error) {
     journal?.close();
     server.close();

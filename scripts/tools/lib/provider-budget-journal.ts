@@ -1,5 +1,7 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { openNarrativeCache, type NarrativeOptions } from "./provider-budget-narrative.js";
+import { INITIAL_TEXT_MICRO_CNY, readAssignment, type Assignment, type UnallocatedOptions } from "./provider-budget-unallocated.js";
 import {
   approvedReservation, ARK_IMAGE_PATH, ARK_VIDEO_PATH, BudgetError, check, DEEPSEEK_CHAT_PATH, DEEPSEEK_MODEL, DEEPSEEK_RESPONSES_PATH,
   digest, exceededClaim, llmMicroCny, matchesSettlement, record, safeHash, safeInteger, safeTaskId, TASK_CAPS, WORKFLOW_TASK_CAPS_BY_PROFILE,
@@ -12,6 +14,8 @@ const JOURNAL_SCHEMA = "workloom.provider-budget-wal/v1";
 const BOUND_SCHEMA = "workloom.provider-budget-wal/v2";
 type Approval = { approvedMicroCny: number | null; textOnly: boolean };
 const MAX_JOURNAL_BYTES = 512 * 1024;
+// Enough for a native text reservation, receipt and possible freeze record.
+const ASSIGNED_REQUEST_BYTES = 2048;
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,95}$/;
 
 type BudgetLimits = { profile?: never; caps: TaskCaps }
@@ -201,7 +205,7 @@ function validReviewBody(body: unknown, phase: ReviewDecision, target: ReviewTar
   } catch { return false; }
 }
 
-type Event = Correction | ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
+type Event = Assignment | Correction | ReviewRenewal | FinalWindow | Reserve | Ack | Settle | Freeze | Retain | Increase | Allocation | Rebalance;
 
 function validRebalance(value: unknown): value is RebalanceDecision {
   return record(value) && Object.keys(value).length === 14 && value.schema === REBALANCE_SCHEMA
@@ -348,9 +352,13 @@ function existingCaps(value: unknown, profile: BudgetProfile | undefined): TaskC
   return value as TaskCaps | WorkflowTaskCaps;
 }
 
-function parseEvent(raw: string, capped: boolean): Event {
+function parseEvent(raw: string, capped: boolean, assignment?: Assignment): Event {
   const row: unknown = JSON.parse(raw);
   check(record(row) && safeHash(row.hash) && safeInteger(row.at, 1), "BUDGET_JOURNAL_INVALID", 503);
+  if (row.type === "assign-unallocated") {
+    check(assignment && raw === JSON.stringify(assignment), "BUDGET_UNALLOCATED_MISMATCH", 503);
+    return assignment;
+  }
   if (row.type === "reserve-weekend") {
     const at = row.at;
     const window = reviewedWindows.find(candidate => weekendAdmission(at, candidate));
@@ -428,6 +436,7 @@ export class BudgetJournal {
   private review?: ReviewRenewal;
   private reviewed = 0;
   private correction?: Correction;
+  private assignment?: Assignment;
   private corrected = false;
   private readonly reviewHashes: string[] = [];
   private writeFailed = false;
@@ -438,7 +447,14 @@ export class BudgetJournal {
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
     increase?: IncreaseOptions, allocation?: IncreaseOptions, rebalance?: IncreaseOptions,
-    finalWindow?: IncreaseOptions, renewal?: RenewalOptions, correction?: CorrectionOptions): BudgetJournal {
+    finalWindow?: IncreaseOptions, renewal?: RenewalOptions, correction?: CorrectionOptions,
+    unallocated?: { options: UnallocatedOptions; narrative: NarrativeOptions; fixture: boolean }): BudgetJournal {
+    if (unallocated !== undefined) check(unallocated && textOnly && profile === "workflow-v2"
+      && approvedMicroCny === INITIAL_TEXT_MICRO_CNY && flashWeekendCst && !retainUnknownCostPath
+      && !increase && !allocation && !rebalance && !finalWindow && !renewal && !correction
+      && scope.video.seconds === 30 && scope.video.ratio === "9:16" && scope.video.resolution === "480p"
+      && scope.inlineImageSha256.length === 0, "BUDGET_UNALLOCATED_INVALID", 503);
+    const assignment = unallocated && readAssignment(unallocated.options, task, unallocated.narrative.scope);
     if (increase !== undefined) check(increase && retainUnknownCostPath === undefined && textOnly && profile === "workflow-v2"
       && approvedMicroCny === ORIGINAL_LIMIT, "BUDGET_INCREASE_INVALID", 503);
     if (allocation !== undefined) check(allocation && increase && increase.decisionPath === undefined
@@ -477,7 +493,7 @@ export class BudgetJournal {
     let created = false;
     try {
       // No change decision may create a journal or replace its original header.
-      const existingOnly = decision || increase;
+      const existingOnly = decision || increase || assignment;
       fd = openSync(path, existingOnly ? flags : flags | constants.O_CREAT | constants.O_EXCL, 0o600);
       created = !existingOnly;
     } catch (error) {
@@ -515,8 +531,13 @@ export class BudgetJournal {
       }, now, path, stat.size, weekend);
       let prefixLength = Buffer.byteLength(first!) + 1;
       let latestAt = header.at;
+      let last: Event | undefined;
       for (const line of rest) {
-        const event = parseEvent(line, approvedMicroCny !== null);
+        const event = parseEvent(line, approvedMicroCny !== null, assignment);
+        if (event.type === "assign-unallocated") {
+          check(unallocated && !unallocated.options.apply, "BUDGET_UNALLOCATED_ALREADY_USED", 503);
+          journal.verifyAssignment(event, bytes.subarray(0, prefixLength), latestAt, last);
+        }
         if (event.type === "reserve-weekend") check(profile === "workflow-v2" && textOnly && event.at >= header.at,
           "BUDGET_JOURNAL_INVALID", 503);
         if (approval && (event.type === "reserve" || event.type === "reserve-weekend")) {
@@ -555,7 +576,21 @@ export class BudgetJournal {
         }
         latestAt = Math.max(latestAt, event.at);
         journal.apply(event);
+        last = event;
         prefixLength += Buffer.byteLength(line) + 1;
+      }
+      if (assignment && unallocated) {
+        if (unallocated.options.apply) {
+          journal.verifyAssignment(assignment, bytes, latestAt, last);
+          check(bytes.length + Buffer.byteLength(JSON.stringify(assignment)) + 1 + ASSIGNED_REQUEST_BYTES <= MAX_JOURNAL_BYTES,
+            "BUDGET_JOURNAL_SPACE_REQUIRED", 503);
+          // Authenticate the original sidecar before writing. Never create a
+          // new binding to make an unrelated or missing cache look admissible.
+          openNarrativeCache(unallocated.narrative, path, journal, unallocated.fixture, true, bytes);
+          check(!journal.expired, "BUDGET_UNALLOCATED_MISMATCH", 503);
+          journal.write(assignment);
+        }
+        check(journal.assignment, "BUDGET_UNALLOCATED_MISMATCH", 503);
       }
       if (pendingIncrease) {
         const event: Increase = { type: "increase-text-budget", ...pendingIncrease };
@@ -615,8 +650,20 @@ export class BudgetJournal {
   }
 
   private get currentLimit(): number | null {
-    return this.review?.textMicroCny ?? this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
+    return this.assignment?.toMicroCny ?? this.review?.textMicroCny ?? this.finalWindow?.textMicroCny ?? this.rebalance?.textMicroCny ?? this.allocation?.textMicroCny ?? this.increase?.toMicroCny
       ?? this.header.approval?.approvedMicroCny ?? null;
+  }
+
+  private verifyAssignment(event: Assignment, prefix: Buffer, latestAt: number, last?: Event): void {
+    const { usage } = this.counters();
+    check(!this.assignment && !this.retained && !this.increase && !this.frozen && !this.expired
+      && this.weekend && weekendAdmission(event.at, this.weekend) && event.at >= latestAt && safeInteger(this.now(), event.at)
+      && this.header.schema === BOUND_SCHEMA && this.currentLimit === event.fromMicroCny
+      && last?.type === "settle-weekend" && last.hash === event.hash && this.find(last.hash)?.usage?.kind === "llm"
+      && prefix.length === event.journalBytes && digest(prefix) === event.journalSha256
+      && usage.microCny === event.settledMicroCny && usage.reservedMicroCny === 0 && usage.llmCalls > 0
+      && [...this.byHash.values()].every(row => row.usage?.kind === "llm"),
+    "BUDGET_UNALLOCATED_MISMATCH", 503);
   }
 
   // This is a separately instructed, ordered review of expired tickets.
@@ -815,6 +862,8 @@ export class BudgetJournal {
       // bound. Neither replay nor a later settlement can turn it into credit.
       this.retained = event;
       this.freezeEvent = undefined;
+    } else if (event.type === "assign-unallocated") {
+      this.assignment = event;
     } else if (event.type === "increase-text-budget") {
       this.increase = event;
     } else if (event.type === "allocate-task-budget") {
@@ -858,6 +907,8 @@ export class BudgetJournal {
   reserve(hash: string, wireSha256: string, claim: Claim, body?: unknown): void {
     check(!this.frozen, "BUDGET_FROZEN", 423);
     check(!this.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
+    if (this.assignment) check(this.journalSize + ASSIGNED_REQUEST_BYTES <= MAX_JOURNAL_BYTES,
+      "BUDGET_JOURNAL_SPACE_REQUIRED", 503);
     if (this.review) {
       const target = this.verifyReviewSlot(!!this.weekend, this.now(), hash, wireSha256);
       check(validReviewBody(body, this.review, target, this.correction)
@@ -992,6 +1043,9 @@ export class BudgetJournal {
         settledLlmTokens: { input: settledLlmInputTokens, output: settledLlmOutputTokens } } : {}),
       consumed: { llmGrossTokens: usage.settledLlmGrossTokens, microCny: usage.settledMicroCny },
       reserved: { llmGrossTokens: usage.llmGrossTokens - usage.settledLlmGrossTokens, microCny: usage.reservedMicroCny, calls: holds.length },
+      ...(this.assignment ? { unallocated: { fromMicroCny: this.assignment.fromMicroCny, addMicroCny: this.assignment.addMicroCny,
+        toMicroCny: this.assignment.toMicroCny, totalMicroCny: this.assignment.totalMicroCny,
+        videoMicroCny: this.assignment.videoMicroCny, decisionSha256: this.assignment.decisionSha256, at: this.assignment.at } } : {}),
       ...(this.correction ? { cameraEvidence: { used: this.corrected, shotId: this.correction.shotId, at: this.correction.at } } : {}),
       ...(this.review ? { expiredReview: { admitted: this.reviewed, total: this.review.shots.length,
         projectId: this.review.projectId, sourceStageRunId: this.review.sourceStageRunId,

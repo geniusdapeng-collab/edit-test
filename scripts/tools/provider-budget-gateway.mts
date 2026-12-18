@@ -3,6 +3,23 @@ import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { startProviderBudgetGateway } from "./lib/provider-budget-gateway.js";
 import { BudgetError, check } from "./lib/provider-budget-policy.js";
+import type { UnallocatedOptions } from "./lib/provider-budget-unallocated.js";
+
+function unallocatedOptions(values: Map<string, string>): UnallocatedOptions | undefined {
+  const apply = values.get("--apply-unallocated");
+  const decision = values.get("--assign-unallocated"), approval = values.get("--unallocated-approval");
+  const task = values.get("--unallocated-task"), video = values.get("--unallocated-video");
+  const decisionSha256 = process.env.WORKLOOM_BUDGET_UNALLOCATED_DECISION_SHA256;
+  const approvalSha256 = process.env.WORKLOOM_BUDGET_UNALLOCATED_APPROVAL_SHA256;
+  const taskSha256 = process.env.WORKLOOM_BUDGET_UNALLOCATED_TASK_SHA256;
+  const videoSha256 = process.env.WORKLOOM_BUDGET_UNALLOCATED_VIDEO_SHA256;
+  if ([apply, decision, approval, task, video, decisionSha256, approvalSha256, taskSha256, videoSha256]
+    .every(item => item === undefined)) return;
+  check((apply === undefined || apply === "1") && decision && approval && task && video
+    && decisionSha256 && approvalSha256 && taskSha256 && videoSha256, "BUDGET_UNALLOCATED_INVALID", 503);
+  return { apply: apply === "1", decisionPath: resolve(decision), approvalPath: resolve(approval), taskPath: resolve(task),
+    videoPath: resolve(video), decisionSha256, approvalSha256, taskSha256, videoSha256 };
+}
 
 function parseArgs(args: string[]) {
   const values = new Map<string, string>();
@@ -11,6 +28,7 @@ function parseArgs(args: string[]) {
     const value = args[i + 1];
     check(option && ["--port", "--task", "--journal", "--scope", "--profile", "--retain-unknown-cost",
       "--flash-weekend-cst", "--serialize-text", "--resume-narrative", "--increase-text-budget", "--increase-approval",
+      "--assign-unallocated", "--unallocated-approval", "--unallocated-task", "--unallocated-video", "--apply-unallocated",
       "--allocate-task-budget", "--allocation-approval", "--rebalance-task-budget", "--rebalance-approval",
       "--final-text-window", "--final-window-approval", "--expired-prompt-review",
       "--review-original-approval", "--review-human-consent", "--camera-evidence", "--camera-consent", "--camera-failure"].includes(option)
@@ -59,12 +77,13 @@ function parseArgs(args: string[]) {
   const projectScope = values.get("--resume-narrative");
   const key = process.env.WORKLOOM_BUDGET_NARRATIVE_KEY;
   const narrative = projectScope !== undefined || key !== undefined ? { scope: projectScope ?? "", key: key ?? "" } : undefined;
-  if (narrative || decision || flashWeekendCst || increase || allocation || rebalance || finalWindow || renewal || correction) check(
+  const unallocated = unallocatedOptions(values);
+  if (unallocated || narrative || decision || flashWeekendCst || increase || allocation || rebalance || finalWindow || renewal || correction) check(
     values.has("--task") && scopePath && values.get("--profile") === "workflow-v2",
     "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
   const serial = values.get("--serialize-text");
   check(serial === undefined || serial === "1", "BUDGET_GATEWAY_ARGUMENTS_INVALID", 503);
-  return { port, narrative, increase, allocation, rebalance, finalWindow, renewal, correction, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
+  return { port, narrative, increase, allocation, rebalance, finalWindow, renewal, correction, unallocated, serializeText: serial === "1", flashWeekendCst, ...(decision ? { retainUnknownCostPath: resolve(decision) } : {}), task: values.get("--task") ?? "local-task", journalPath: resolve(journal), scope, profile: values.get("--profile") };
 }
 
 async function main() {
@@ -84,6 +103,8 @@ async function main() {
     console.log("Keep the original pins and WORKLOOM_BUDGET_REVIEW_SHA256. Only the specified prompt reviews are eligible, never media.");
     console.log("Corrected camera evidence only: --camera-evidence DECISION --camera-consent HUMAN --camera-failure RECEIPT");
     console.log("Keep WORKLOOM_BUDGET_CAMERA_SHA256 and prior pins. No new credit. No automatic retry.");
+    console.log("Existing eligible task: --assign-unallocated DECISION --unallocated-approval ORIGINAL --unallocated-task TASK --unallocated-video ESTIMATE");
+    console.log("First activation only: --apply-unallocated 1. Keep all four independent pins and original 20000000 limit. See docs/edit-task-unallocated.md.");
     console.log("With verified weekend pricing: --flash-weekend-cst YYYY-MM-DD (allowlisted day, capped text-only workflow-v2, before 23:00 UTC+8).");
     console.log("With capped text only: --serialize-text 1 (one request at a time, up to 4 waiting for at most 90 seconds).");
     console.log("Capped serial workflow-v2 only: --resume-narrative TENANT/WORKSPACE/PROJECT with a separate WORKLOOM_BUDGET_NARRATIVE_KEY.");
