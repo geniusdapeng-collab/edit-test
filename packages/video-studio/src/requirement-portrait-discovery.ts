@@ -13,8 +13,8 @@ const examples = {
     painPoints: [], contentExpectations: [marker + "期望一", marker + "期望二"],
   },
   risk: {
-    businessConstraints: [marker + "原文给出的真实限制"],
     technicalRisks: [{ risk: marker + "某场具体风险", level: "medium", impact: marker + "对该场的影响" }],
+    businessConstraints: [marker + "原文给出的真实限制"],
     mitigationSuggestions: [marker + "该场可执行的措施"],
   },
   reference: {
@@ -26,23 +26,22 @@ const rules = {
   audience: "primaryAudience 为对象，年龄段、性别和消费水平各选一个枚举值。兴趣、次要受众、情绪触发、痛点与内容期望均用字符串数组。"
     + "受众分析依据写在这些句子中，不加摘要、人设、证据或审核字段。",
   risk: "【本次响应边界】顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组。"
-    + "只有 technicalRisks 使用对象，一至五项。每项仅有 risk、level、impact，level 取 high、medium、low 之一。"
-    + "businessConstraints 和 mitigationSuggestions 各一至四个纯字符串。每项直接写一句话，场景定位放在句内。"
-    + "先写 businessConstraints，提取本片必须满足的真实限制，至少一条。再写 technicalRisks，最后写 mitigationSuggestions。"
-    + "businessConstraints 按主题归并，每个主题只用一个字符串。可分为交付规格、人物与许可、分镜动作、声音与文字四类，"
-    + "只列原文存在的主题。同类限制在一句内用中文顿号连接，保留所有限定条件，不得遗漏，不按镜号或参数逐个拆成数组项。"
-    + "逐镜核对后合并同类风险，保留每处重要冲突与对应场次。风险、影响和对策分别用短句表达，避免照抄剧本或展开推理。"
-    + "多项风险共用对策时，在同一个字符串内列明对应场次和各自措施。最后核对三组数量上限依次为四、五、四。"
-    + "不要把约束或建议写成对象，不加场景、人物、证据、状态、结论或其他字段。",
+    + "\n按以下顺序逐组写完，每组至少一项。每个数组元素独占一行，相邻元素和相邻字段之间用英文逗号分隔。"
+    + "\n1. technicalRisks 写一至五个对象。每项仅含 risk、level、impact，分别写具体场次和风险、严重程度、对该场的影响。"
+    + "level 只选 high、medium、low 中的一个。合并同类风险，保留每处重要冲突及场次。"
+    + "\n2. businessConstraints 写一至四个字符串。把原文的真实限制按主题归并，每类用一句话，保留适用范围和条件，不得遗漏。"
+    + "只写实际存在的主题，可按交付规格、人物与许可、分镜动作、声音与文字归类。"
+    + "\n3. mitigationSuggestions 写一至四个字符串，句内点明场次及措施，多项风险共用措施时合并表述。"
+    + "\n逐组检查。三个数组缺一不可。只有第一组使用对象，后两组只用短句，不另加字段。",
   reference: "仅在 styleReferences 写两至四个手法字符串。另两个数组留空。",
 };
 
 export function portraitDiscoveryOutput(name: keyof typeof examples, fields: string[], feedback: string): string {
   return "\n\n输入资料结束。按末尾 JSON Schema 输出数据实例。顶层字段只可使用 " + fields.join("、") + "。"
     + feedback + (name === "risk" && feedback
-      ? "\n校验反馈中的键名不能写进回答。重新依据原始材料完整评估，不能添加纠正说明、分组标题或计数字段。" : "")
+      ? "\n校验信息只用于定位错误。路径提到的必填字段仍须输出。重新完整评估，不输出诊断元数据、计数或纠正说明。" : "")
     + "\n" + rules[name]
-    + "\n【本次数据实例格式】\n" + JSON.stringify(examples[name])
+    + "\n【本次数据实例格式】\n" + JSON.stringify(examples[name], null, name === "risk" ? 2 : undefined)
     + "\n仅参照键名、类型和嵌套。替换所有示例文字，按本次资料独立选择枚举和条数。"
     + "只写一个完整 JSON 对象，键名各出现一次。用英文双引号和逗号，句内引语用中文引号。"
     + "检查数组与对象闭合，不输出结构定义、外层包装、解释或代码块。";
