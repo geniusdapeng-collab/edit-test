@@ -10,13 +10,17 @@ afterEach(async () => { for (const stop of cleanup.splice(0)) await stop(); });
 const balances = (total: string, enabled = true) => ({
   is_available: enabled, balance_infos: [{ currency: "CNY", total_balance: total, private: "must-not-leak" }],
 });
-async function fixture(read: () => Response, declined = false) {
+async function fixture(read: () => Response, declined = false,
+    budget: { limit?: number | null; weekend?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "edit-preflight-"));
   const token = "test-local-authentication-credential-12345";
   const requests: string[] = [];
   const server = await startProviderBudgetGateway({
     task: "test-budget", journalPath: join(dir, "journal"), port: 0, clientToken: token, balancePreflight: true,
-    approvedMicroCny: 21000000, deepSeekApiKey: "test-provider-key",
+    approvedMicroCny: budget.limit === null ? undefined : (budget.limit ?? 21000000), deepSeekApiKey: "test-provider-key",
+    ...(budget.weekend ? { flashWeekendCst: "2026-12-19", profile: "workflow-v2",
+      scope: { video: { seconds: 30, ratio: "9:16", resolution: "480p" } },
+      now: () => Date.parse("2026-12-19T06:00:00+08:00") } : {}),
     fetchImpl: async (url, init) => {
       requests.push(String(url));
       if (init?.method === "GET") return read();
@@ -68,4 +72,24 @@ it("rechecks the request identity after awaiting two overlapping readbacks", asy
   const pair = await Promise.all([call(DEEPSEEK_CHAT_PATH), call(DEEPSEEK_CHAT_PATH)]);
   expect(pair.map(r => r.status).sort()).toEqual([200, 409]);
   expect(requests.filter(r => !r.endsWith("/balance"))).toHaveLength(1);
+});
+
+it.each([
+  [false, 4_456_448, 4_456_448], [false, 4_456_447, 4_456_448],
+  [true, 2_228_224, 2_228_224], [true, 2_215_569, 2_228_224],
+  [true, 1, 2_228_224], [false, null, 4_456_448],
+] as const)("previews the full text hold without reserving money, case %#", async (weekend, limit, requiredMicroCny) => {
+  const { call, requests } = await fixture(() => Response.json(balances("4.51")), false, { limit, weekend });
+  const shortfallMicroCny = limit === null ? 0 : Math.max(0, requiredMicroCny - limit);
+  const before = (await call("/budget/status")).data;
+  for (let i = 0; i < 2; i++) {
+    expect((await call("/budget/preflight")).data).toMatchObject({ ready: !shortfallMicroCny,
+      textAccount: { available: true }, budget: { live: true, reserved: { calls: 0 },
+        fullTextWindow: { requiredMicroCny, shortfallMicroCny } } });
+  }
+  expect((await call("/budget/status")).data).toEqual(before);
+  expect((await call(DEEPSEEK_CHAT_PATH)).status).toBe(shortfallMicroCny ? 429 : 200);
+  expect(requests.filter(r => !r.endsWith("/balance"))).toHaveLength(shortfallMicroCny ? 0 : 1);
+  if (shortfallMicroCny) expect((await call("/budget/status")).data).toEqual(before);
+  if (limit === requiredMicroCny) expect((await call("/budget/preflight")).data.ready).toBe(false);
 });

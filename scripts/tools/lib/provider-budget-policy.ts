@@ -152,6 +152,12 @@ export function normalizeApprovedMicroCny(value: unknown): number | null {
   return amount;
 }
 
+/** Maximum hold for one canonical text request before its messages are known. */
+export function fullTextReservation(): number {
+  const { maxLlmTokens, maxLlmOutputTokens } = EDIT_CANONICAL_CASE_BUDGET;
+  return llmMicroCny(maxLlmTokens - maxLlmOutputTokens, maxLlmOutputTokens);
+}
+
 // Native tokenization estimates the input. Under a hard approval, allow for
 // every input the provider could bill within its shared context. Output is
 // more expensive, so the worst case occurs at the requested output ceiling.

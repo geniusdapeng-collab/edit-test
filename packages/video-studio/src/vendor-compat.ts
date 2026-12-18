@@ -559,6 +559,11 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
     const restores: Array<() => void> = [];
     type Observation = { report: FusionRecord; first?: unknown; progress?: () => void };
     const observations = new AsyncLocalStorage<Observation>();
+    // Match only the local gateway's exact refusal on a failed transport result.
+    // In particular, never infer the cause from generated text or an arbitrary 429.
+    const refusedHold = (reply: unknown) => isPlainObject(reply) && reply.success === false
+      && reply.error === "模型调用失败：HTTP 429（BUDGET_CNY_EXCEEDED: BUDGET_CNY_EXCEEDED）";
+    const budgetFailure = () => new Error("FIELD_QUALITY_BUDGET_EXCEEDED");
     const checkMod = vendorRequire(checkPath) as {
       FieldCheckAgent?: { prototype?: Record<string, unknown> };
       SNAKE_TO_CAMEL: Record<string, string>;
@@ -624,11 +629,12 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         const sync = scope ? portraitRepairAliases(args[0], requested) : undefined;
         const allowed = new Set(requested.map(canonical));
         const normalizedPaths = new Set<string>();
-        let acceptedText = false;
+        let acceptedText = false, refused = false;
         // runAll 并行复用同一修复器。每批单独绑定接收者，保留上层审核和原生超时、截断、动作记录。
         const receiver = Object.create(this) as Record<string, unknown>;
         receiver.llm = { reason: async (...input: unknown[]) => {
           const reply = await Reflect.apply(reason, engine, input);
+          refused = refusedHold(reply);
           if (!isPlainObject(reply) || reply.success !== true || typeof reply.content !== "string") return reply;
           const parsed = extractJson(reply.content);
           if (!parsed.ok || !isPlainObject(parsed.data) || !Object.hasOwn(parsed.data, "repaired_fields")) return reply;
@@ -667,6 +673,7 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
           return { ...reply, content: JSON.stringify({ ...parsed.data, repaired_fields: Object.fromEntries(accepted.values()) }) };
         } };
         const result = await Reflect.apply(original, receiver, args);
+        if (refused) throw budgetFailure();
         const checked = sync ? sync.finish(result) : result;
         // 原生可能优先写 camelCase。只同步点路径实际产生的动作，使用截断后的值，保留未修复项。
         if (!sync && normalizedPaths.size && isPlainObject(result?.repaired) && Array.isArray(result.actions)) {
@@ -780,7 +787,10 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         return reply;
       } catch (error) {
         report.status = "unverified";
-        report.code = "FIELD_QUALITY_CHECK_FAILED";
+        const first = observation.first ?? error;
+        report.code = first instanceof Error && first.cause instanceof Error
+          && first.cause.message === "FIELD_QUALITY_BUDGET_EXCEEDED"
+          ? "FIELD_QUALITY_BUDGET_EXCEEDED" : "FIELD_QUALITY_CHECK_FAILED";
         throw error;
       } finally {
         delete observation.progress;
@@ -815,6 +825,7 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
                   } catch (error) { cause = error; throw error; }
                 } };
                 const issues = await native.check.call(isolated, card);
+                if (refusedHold(received)) throw budgetFailure();
                 const parsed = isPlainObject(received) && received.success === true && typeof received.content === "string"
                   ? parseStrictSceneJsonObject(received.content) : null;
                 if (!isPlainObject(parsed) || !Array.isArray(parsed.issues) || !Array.isArray(issues)
@@ -3121,6 +3132,10 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       const quality = stages.fieldQuality as FusionRecord | undefined;
       if (quality?.status === "unverified") {
         result.success = false;
+        if (quality.code === "FIELD_QUALITY_BUDGET_EXCEEDED") {
+          throw new CinematicSkillError("FIELD_QUALITY_BUDGET_EXCEEDED",
+            "文字网关拒绝本次预占（BUDGET_CNY_EXCEEDED），请核对原账本剩余和在途费用，勿重复提交。", "unverified");
+        }
         throw new CinematicSkillError("FIELD_QUALITY_CHECK_FAILED", "检查未取得有效回执，拒绝规则恢复", "unverified");
       }
       const design = stages.phase2Design as FusionRecord | undefined;

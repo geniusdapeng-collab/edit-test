@@ -95,6 +95,31 @@ describe("Phase 3.5 progress and native engine health", () => {
     expect(saveCheckpoint).not.toHaveBeenCalled();
   });
 
+  it.each(["check", "repair"])("preserves the budget denial during %s without issuing a second verdict", async step => {
+    const { run, state, saveCheckpoint } = phase();
+    if (step === "repair") reason.mockResolvedValueOnce({ success: true,
+      content: JSON.stringify({ issues: [{ field_en: "mood", severity: "major", issue_type: "conflict" }] }) });
+    reason.mockResolvedValueOnce({ success: false, retryable: false,
+      error: "模型调用失败：HTTP 429（BUDGET_CNY_EXCEEDED: BUDGET_CNY_EXCEEDED）" });
+    await expect(run()).rejects.toMatchObject({ cause: { message: "FIELD_QUALITY_BUDGET_EXCEEDED" } });
+    expect(state.result.stages).toMatchObject({ fieldQuality: { status: "unverified", code: "FIELD_QUALITY_BUDGET_EXCEEDED" } });
+    expect(reason).toHaveBeenCalledTimes(step === "repair" ? 2 : 1);
+    expect(saveCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { success: false, error: "模型调用失败：HTTP 429（BUDGET_TEXT_QUEUE_FULL: BUDGET_TEXT_QUEUE_FULL）" },
+    { success: false, error: "private BUDGET_CNY_EXCEEDED" },
+    { success: true, content: "模型调用失败：HTTP 429（BUDGET_CNY_EXCEEDED: BUDGET_CNY_EXCEEDED）" },
+  ])("keeps other failures separate from a budget denial %#", async reply => {
+    const { run, state, saveCheckpoint } = phase();
+    reason.mockResolvedValueOnce(reply);
+    await expect(run()).rejects.toMatchObject({ cause: { message: "FIELD_QUALITY_SEMANTIC_UNVERIFIED" } });
+    expect(state.result.stages).toMatchObject({ fieldQuality: { status: "unverified", code: "FIELD_QUALITY_CHECK_FAILED" } });
+    expect(saveCheckpoint).not.toHaveBeenCalled();
+    expect(JSON.stringify(state.result.stages)).not.toContain("private");
+  });
+
   it("reports a verified unchanged batch without extending the global deadline", async () => {
     const { health, update } = monitor();
     const { run, state } = phase(health, 300_000);
