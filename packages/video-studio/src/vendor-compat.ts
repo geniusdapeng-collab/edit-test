@@ -17,6 +17,8 @@
 import { existsSync, readFileSync, lstatSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { bindPortraitFusionAliases, portraitRepairAliases, projectPortraitFusionAliases } from "./portrait-fusion-aliases.js";
+import { checkFusedVoiceovers, fusionVoiceovers } from "./fusion-voiceover.js";
 import { bindFusionStop, bindSingleShotFusion } from "./single-shot-fusion.js";
 import { DESIGN_VERSION, designContext, designControls, runVerifiedDesign } from "./design-evidence.js";
 import { bindMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
@@ -57,6 +59,7 @@ import {
   applyCinematicFusion, bindCinematicPlan, readCinematicDirectives,
   type CinematicSkillRouter, type CinematicSkillStatus, type CinematicSkillPlan,
 } from "./cinematic-skill-policy.js";
+import { extractedVoiceovers, parseVoiceoverScript, screenplayVoiceovers, voiceoverPrompt } from "./narrative-voiceover.js";
 
 /**
  * 注入依赖保活桥（2026-09-22 真机根因）
@@ -559,6 +562,10 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
         const engine = this.llm as { reason?: (...input: unknown[]) => unknown } | undefined;
         const reason = engine?.reason, requested = args[2];
         if (typeof reason !== "function" || !Array.isArray(requested)) return Reflect.apply(original, this, args);
+        const policy = durationProjectionOptions({});
+        const sync = !policy.frozenSegments && spokenDirection(policy)?.narration
+          && policy.narrativeTiming instanceof NarrativePortraitTiming && policy.narrativeTiming.controlled
+          && screenplayVoiceovers() ? portraitRepairAliases(args[0], requested) : undefined;
         const allowed = new Set(requested.map(canonical));
         const normalizedPaths = new Set<string>();
         // runAll 并行复用同一修复器。每批单独绑定接收者，保留上层审核和原生超时、截断、动作记录。
@@ -594,11 +601,13 @@ export function installVendorFieldQualityBridge(options: { log?: (line: string) 
             changed = true;
             log("[vendor-compat] character 修复丢失无人声明，保留原字段送审");
           }
+          sync?.observeNativeFields(Object.fromEntries(accepted.values()));
           if (!changed) return reply;
           log(`[vendor-compat] 字段修复键归一：本批保留 ${accepted.size} 项，冲突 ${conflicts.size} 项`);
           return { ...reply, content: JSON.stringify({ ...parsed.data, repaired_fields: Object.fromEntries(accepted.values()) }) };
         } };
         const result = await Reflect.apply(original, receiver, args);
+        if (sync) return sync.finish(result);
         // 原生可能优先写 camelCase。只同步点路径实际产生的动作，使用截断后的值，保留未修复项。
         if (normalizedPaths.size && isPlainObject(result?.repaired) && Array.isArray(result.actions)) {
           for (const action of result.actions) {
@@ -1829,6 +1838,9 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
   const durationOf = (record: Recordish): number => {
     return readShotPlan(record)?.planSeconds ?? 0;
   };
+  const voiceoverPlan = (policy: DurationProjectionBridgeOptions) =>
+    !policy.frozenSegments && spokenDirection(policy)?.narration && policy.narrativeTiming?.controlled
+      ? screenplayVoiceovers() : undefined;
 
   // Fusion expands fields.dialogue into the display string, but its native
   // assembler renders dialogueBlocks instead. Verify the entire numbered
@@ -2002,6 +2014,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     const script = source === "script-generator";
     const shotIds = records.map((record, index) => idOf(record, `${kindLabel}-${index + 1}`));
     if (script) timing?.link(records, shotIds);
+    const plan = source === "production-engine.normalize" ? voiceoverPlan(current) : undefined;
+    const narration = plan && extractedVoiceovers(plan, records);
     const plans = records.map((record, index) => {
       const fields = { duration: record.duration as number | undefined, timing: record.timing as ProjectionShotInput["timing"] };
       // The writer authors timing.duration. Phase 3 may later extend the top-level duration.
@@ -2015,7 +2029,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       duration: plans[index]?.planSeconds,
       // The production engine serializes labels on both marketing and narrative shots.
       // Only the exact source-verified serialization can be replaced for timing.
-      dialogue: silent ? [] : timing || spokenDirection(current) ? spokenDialogue(record, index, fusion) : record.dialogue,
+      dialogue: silent ? [] : narration?.get(shotIds[index]!)?.spoken
+        ?? (timing || spokenDirection(current) ? spokenDialogue(record, index, fusion) : record.dialogue),
       speechLanguage,
       emotion: (record.emotion as string | undefined) ?? (record.mood as string | undefined),
       mood: record.mood as string | undefined,
@@ -2070,6 +2085,8 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       const next = applied[index] as Recordish;
       record.duration = next.duration;
       record.timing = next.timing;
+      const voiceover = narration?.get(shotIds[index]!);
+      if (voiceover) record.dialogue = voiceover.wire;
     });
     emit({
       kind: "projected",
@@ -2108,12 +2125,14 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
     const parse = prototype?._parseLLMResponse;
     if (!prototype || typeof build !== "function" || typeof resolveVoiceover !== "function"
       || typeof generate !== "function" || typeof call !== "function" || typeof parse !== "function") return;
-    // Keep the native retry loop for transport errors. A final structured result
-    // with prohibited speech is terminal for this generation, even on its retry.
-    const generation = new AsyncLocalStorage<{ terminalError?: SilentScreenplayError }>();
+    // A controlled narration gets only one writer dispatch. Preserve the
+    // original failure across native retries without sharing it with other runs.
+    const generation = new AsyncLocalStorage<{ terminalError?: Error; voiceovers?: ReturnType<typeof screenplayVoiceovers> }>();
     prototype.generate = function patchedGenerate(this: unknown, ...args: unknown[]): unknown {
-      if (durationProjectionOptions(options).speechPolicy !== "none") return Reflect.apply(generate, this, args);
-      return generation.run({}, () => Reflect.apply(generate, this, args));
+      const policy = durationProjectionOptions(options);
+      const voiceovers = voiceoverPlan(policy);
+      if (!voiceovers && policy.speechPolicy !== "none") return Reflect.apply(generate, this, args);
+      return generation.run({ voiceovers }, () => Reflect.apply(generate, this, args));
     };
     prototype._buildGenerationPrompt = function patchedBuildGenerationPrompt(this: unknown, ...args: unknown[]): string {
       const policy = durationProjectionOptions(options);
@@ -2131,7 +2150,9 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       if (policy.speechPolicy === "none") prompt = bindSilentScreenplayPrompt(prompt, Boolean(policy.frozenSegments));
       else if (direction && metadata) prompt = screenplaySpeech(prompt, direction, metadata);
       if (policy.frozenSegments) return bindFrozenScreenplayPrompt(prompt, policy.frozenSegments);
-      return policy.narrativeTiming?.prompt(prompt, policy.minShotSeconds ?? 4, policy.maxShotSeconds ?? 30) ?? prompt;
+      const timed = policy.narrativeTiming?.prompt(prompt, policy.minShotSeconds ?? 4, policy.maxShotSeconds ?? 30) ?? prompt;
+      const voiceovers = generation.getStore()?.voiceovers ?? voiceoverPlan(policy);
+      return voiceovers ? timed + voiceoverPrompt(voiceovers) : timed;
     };
     prototype._resolveVoiceoverPolicy = function patchedVoiceoverPolicy(this: unknown, ...args: unknown[]): Recordish {
       const native = Reflect.apply(resolveVoiceover, this, args);
@@ -2172,7 +2193,14 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
             { ...request, systemPrompt: system, forceJson: true });
         },
       } } });
-      return Reflect.apply(call, receiver, args);
+      const attempt = generation.getStore();
+      if (!attempt?.voiceovers) return Reflect.apply(call, receiver, args);
+      if (attempt.terminalError) throw attempt.terminalError;
+      attempt.terminalError = new Error("CONTROL_VOICEOVER_DUPLICATE: 不重复派发本次编剧请求");
+      return Promise.resolve(Reflect.apply(call, receiver, args)).catch((error: unknown) => {
+        if (error instanceof Error) attempt.terminalError = error;
+        throw error;
+      });
     };
     prototype._parseLLMResponse = function patchedScriptParse(this: unknown, response: string, ...args: unknown[]): unknown {
       if (durationProjectionOptions(options).speechPolicy === "none") {
@@ -2192,7 +2220,15 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
           throw error;
         }
       }
-      return Reflect.apply(parse, this, [response, ...args]);
+      const attempt = generation.getStore();
+      const voiceovers = attempt?.voiceovers ?? voiceoverPlan(durationProjectionOptions(options));
+      const native = () => Reflect.apply(parse, this, [response, ...args]);
+      if (!voiceovers) return native();
+      try { return parseVoiceoverScript(voiceovers, response, native); }
+      catch (error) {
+        if (attempt && error instanceof Error) attempt.terminalError = error;
+        throw error;
+      }
     };
     restores.push(() => {
       prototype.generate = generate;
@@ -2820,8 +2856,14 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           bindSpokenFusion(scoped, speech, Boolean(evidence.portraitFusion));
           evidence.speechDirectionHash = speechFusionHash(speech);
         }
-        if (controls && !evidence.actorRefinement) bindSingleShotFusion(scoped, false, controls.guidance, !!evidence.portraitFusion);
+        const voiceovers = controls && evidence.portraitFusion && speech?.narration
+          ? fusionVoiceovers(metadata, shots, controls.guidance) : undefined;
+        if (voiceovers) evidence.voiceoverShots = [...voiceovers.keys()];
+        if (controls && !evidence.actorRefinement) {
+          bindSingleShotFusion(scoped, false, controls.guidance, !!evidence.portraitFusion, voiceovers);
+        }
         bindFusionStop(scoped, !!evidence.actorRefinement || !!controls, !!evidence.portraitFusion);
+        if (voiceovers) bindPortraitFusionAliases(scoped, voiceovers);
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2844,7 +2886,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...(controls ? { controlsHash: controls.digest } : {}),
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
           ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
-          ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: 2 } : {}),
+          ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: voiceovers ? 3 : 2 } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) });
         bindMarketingFusionCheckpoint(scoped, blueprintHash, shots, {
           blueprint, registryHash,
@@ -2854,7 +2896,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
             ...(controls ? { controlsHash: controls.digest } : {}),
             ...(silentNarrative ? { speechPolicy: "none" } : {}),
             ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
-            ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: 2 } : {}),
+            ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: voiceovers ? 3 : 2 } : {}),
             ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) },
         });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });
@@ -2904,8 +2946,11 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
         if (pfResult.degraded === true || Number((pfResult.stats as FusionRecord | undefined)?.failed ?? 0) > 0) {
           throw new CinematicSkillError("PHASE3_FUSION_UNVERIFIED", "融合返回包含降级/失败，不接受规则兜底", "unverified");
         }
-        const merged = this.mergeShots(shots, normalizedUpdated, FUSION_MERGE_FIELDS);
+        const rawMerged = this.mergeShots(shots, normalizedUpdated, FUSION_MERGE_FIELDS);
+        const merged = voiceovers ? projectPortraitFusionAliases(rawMerged, shots) : rawMerged;
+        checkFusedVoiceovers(voiceovers, merged);
         const timed = await this._checkDialogueTiming(merged, blueprint);
+        checkFusedVoiceovers(voiceovers, timed);
         if (controls) designControls(metadata, timed);
         if (remaining() <= 0) throw new CinematicSkillError("PHASE3_BUDGET_EXHAUSTED", "台词检查后阶段预算已耗尽");
         if (!Array.isArray(timed) || timed.length !== shots.length

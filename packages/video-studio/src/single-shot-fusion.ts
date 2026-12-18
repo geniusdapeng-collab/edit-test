@@ -1,3 +1,4 @@
+import type { FusionVoiceovers } from "./fusion-voiceover.js";
 import { isDeepStrictEqual } from "node:util";
 import { nativeProductionResponseCurrent, nativeReasonBlankJson, nativeReasonFailure } from "./llm-adapter.js";
 import { productionCorrection } from "./production-correction.js";
@@ -30,7 +31,7 @@ export function unifyFusionLimits(footer: string): string {
 /** A serial fusion dispatch has exactly one authoritative ID. Preserve every
  * value and the original response content. Only adapt the JSON envelope. */
 export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = false,
-    decisions?: ReadonlyMap<string, Row>) {
+    decisions?: ReadonlyMap<string, Row>, voiceovers?: FusionVoiceovers) {
   if (typeof prompt !== "string" || !Array.isArray(schema.shots) || schema.shots.length !== 1
     || !row(schema.shots[0]) || !row(schema.shots[0].fields) || typeof schema.shots[0].shotId !== "string"
     || !schema.shots[0].shotId.trim() || !isDeepStrictEqual(schema.required, ["shots"])
@@ -90,6 +91,22 @@ export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = 
       delete template[key];
     }
   }
+  const spoken = voiceovers?.get(shotId);
+  if (spoken) {
+    const resolved = decisions?.get(shotId)?.fields;
+    if (deriveAbsence || !row(resolved) || !spoken.line || resolved.dialogue !== "仅画外旁白：「" + spoken.line + "」") {
+      throw new Error("FUSION_SINGLE_VOICEOVER_CONFLICT");
+    }
+    fixed.dialogue = spoken.line;
+    delete template.dialogue;
+    if (!spoken.cast) {
+      if (resolved.portraits !== "NONE") throw new Error("FUSION_SINGLE_VOICEOVER_CONFLICT");
+      for (const key of ["costume", "makeup", "portraits"]) {
+        fixed[key] = key === "portraits" ? resolved.portraits : "无角色出场，不适用";
+        delete template[key];
+      }
+    }
+  }
   const dynamic = keys.filter(key => !Object.hasOwn(fixed, key));
   let rules = unifyFusionLimits(prompt.slice(footer, b));
   rules = replaceRule(rules, labels, "2. 只用模板中的英文键名。中文字段标题只说明内容。");
@@ -116,6 +133,7 @@ export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = 
     + prompt.slice(b + end.length) + "\n本次唯一镜号为 " + JSON.stringify(shotId)
     + "。没有后镜也要写清落幅、环境音如何结束及与上镜的衔接。";
   const text = context + (deriveAbsence ? "\n服装、妆造、定妆照和台词由本次无人、无台词合同给定。不要输出这些键。" : "")
+    + (spoken ? "\n本镜已审原句仅作画外旁白，人物不开口。发声时点和语气属于音频说明。不得另写台词或重复输出已定字段。" : "")
     + "\n只返回 shotId 及本镜 " + dynamic.length + " 个字段，共 " + (dynamic.length + 1) + " 个键。";
   function verify(result: unknown, allowed: readonly string[]) {
     if (nativeReasonFailure(result) === "json-syntax") throw new Error("FUSION_SINGLE_JSON_SYNTAX");
@@ -162,7 +180,8 @@ export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = 
 /** Applied only to the current no-cast, portrait or explicitly controlled receiver, after the normal
  * deadline bridge. A failure must not cause the vendor's truncated fallback
  * or the following shot to issue another billable request. */
-export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisions?: ReadonlyMap<string, Row>, portrait = false) {
+export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisions?: ReadonlyMap<string, Row>, portrait = false,
+    voiceovers?: FusionVoiceovers) {
   const getter = scoped._getLLMEngine;
   const process = scoped.process;
   if (typeof getter !== "function" || typeof process !== "function") throw new Error("FUSION_SINGLE_AGENT_INVALID");
@@ -211,7 +230,7 @@ export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisio
           verified.delete(id);
           return await portraitFill(dispatch, prompt, id, schema.fields as Row, baseline, options);
         }
-        const request = singleShotRequest(prompt, schema, deriveAbsence, decisions);
+        const request = singleShotRequest(prompt, schema, deriveAbsence, decisions, voiceovers);
         if (sent.has(request.shotId)) throw new Error("FUSION_SINGLE_DUPLICATE");
         sent.add(request.shotId);
         const opts = row(options) ? options : {};
