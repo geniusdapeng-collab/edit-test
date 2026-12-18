@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { CinematicSkillError, cinematicSkillHash } from "./cinematic-skill-policy.js";
+import { nativeProductionResponseCurrent, nativeReasonFailure } from "./llm-adapter.js";
+import { productionCorrection } from "./production-correction.js";
 import { resolveControls, shotControlPlanSchema } from "./shot-controls.js";
 
 type Row = Record<string, unknown>;
@@ -105,10 +107,113 @@ function verifyRaw(agent: string, batch: string[], response: unknown) {
   }
 }
 
+// Native Phase 2 passes validator options as the "example" and also shows
+// unrelated sample IDs. Supply the real response shape to the model while
+// preserving the native validator, native agents and the complete shot context.
+function portraitShape(agent: string, ids: string[]) {
+  if (agent === "continuityReview") {
+    const issue = { dimension: { type: "string" }, description: { type: "string" }, suggestion: { type: "string" },
+      severity: { enum: ["critical", "warning", "info"] },
+      affectedShots: { type: "array", minItems: 1, items: { enum: ids } } };
+    return { type: "object", required: ["review"], properties: { review: {
+      type: "object", required: ["issues", "overallScore", "summary"], properties: {
+        overallScore: { type: "number", minimum: 0, maximum: 100 }, summary: { type: "string" },
+        issues: { type: "array", items: { type: "object", properties: issue, required: Object.keys(issue) } },
+      },
+    } } };
+  }
+  return { shots: ids.map(shotId => agent === "audioDesign" ? {
+    shotId, backgroundSound: { environment: "", description: "", intensity: "", spatialLayer: "", frequencySignature: "" },
+    backgroundSoundString: "",
+  } : {
+    shotId, camera: { shot_size: "", movement: "", angle: "", lens: "", speed: "" }, cameraString: "",
+    lighting: { key_light: "", fill_light: "", time_of_day: "", atmosphere: "" }, lightingString: "",
+    composition: "", color_palette: "", depth_of_field: "",
+    timeline: [{ segment: 1, timeRange: "", cameraMovement: "", shotType: "", purpose: "" }],
+  }) };
+}
+
+async function portraitDesign(receiver: Row, call: Function, args: unknown[], name: string,
+    ids: string[], check: () => void) {
+  const getter = receiver._getLLMEngine, system = receiver._getSystemPrompt;
+  const review = name === "continuityReview";
+  const [prompt, schema, fallback, options] = args;
+  if (!ids.length || typeof getter !== "function" || typeof system !== "function" || !nonempty(prompt)
+    || !isDeepStrictEqual(schema, review ? { required: ["review"] }
+      : { required: ["shots"], requiredArrays: ["shots"], rejectEmptyArray: true })) {
+    return failed("DESIGN_TEMPLATE_INVALID", name);
+  }
+  const local = Object.create(receiver) as Row;
+  const example = review ? '["SC01", "SC02"]' : '"SC01"';
+  const header = Reflect.apply(system, receiver, []);
+  if (typeof header !== "string" || header.split(example).length !== 2) return failed("DESIGN_TEMPLATE_INVALID", name);
+  local._getSystemPrompt = () => header.replace(example, () => JSON.stringify(review ? ids.slice(0, 2) : ids[0]));
+  const rules = "\n本批镜号为 " + JSON.stringify(ids) + "。保留原镜号中的前后缀和分隔符。"
+    + (review ? "逐项如实报告连续性问题和严重程度，affectedShots 逐个列出实际受影响的镜号。确无问题时 issues 为空数组。"
+      : "按原序逐镜填写。保持已审人物、物件、动作起止和时点，区分画外、现场与同步发声，不凭空添加人物、口型或声源。"
+        + (name === "audioDesign" ? "逐镜填写完整声场和对应文字描述，声效与实际事件同步，同一动作只触发一次。" : "时间轴按实际时长分段。"))
+    + "仅返回完整 JSON 对象。正文引语使用中文引号，成员间用英文逗号，检查对象与数组逐层闭合。";
+  const end = review ? prompt.length : prompt.lastIndexOf("\n输出JSON:");
+  if (end < 0 || end <= prompt.lastIndexOf("\n## 任务") || prompt.slice(end + 1).includes("\n")) {
+    return failed("DESIGN_TEMPLATE_INVALID", name);
+  }
+  const shape = portraitShape(name, ids);
+  let issued = false;
+  let verified: unknown;
+  let failure: CinematicSkillError | undefined;
+  local._getLLMEngine = () => {
+    const engine = Reflect.apply(getter, receiver, []);
+    if (!row(engine) || typeof engine.reasonStructured !== "function") return failed("DESIGN_AGENT_INVALID", name);
+    const send = engine.reasonStructured.bind(engine);
+    const privateEngine = Object.create(engine) as Row;
+    privateEngine.reasonStructured = async (text: string, original: unknown, opts: Row) => {
+      const rejected = { success: false, retryable: false, error: "DESIGN_RESPONSE_UNVERIFIED" };
+      if (issued || original !== schema) return rejected;
+      issued = true;
+      try {
+        check();
+        const correct = productionCorrection(send, opts);
+        let result = await send(text, shape, opts);
+        if (!nativeProductionResponseCurrent(result)) return rejected;
+        // A review cannot be reissued to obtain a different verdict. Even a
+        // malformed verdict must stop the run before the checkpoint.
+        if (!review) {
+          let reason = nativeReasonFailure(result) === "json-syntax" ? "JSON 语法错误" : "";
+          if (!reason) {
+            try { verifyRaw(name, ids, { result: result.data }); }
+            catch (error) {
+              if (!(error instanceof CinematicSkillError)) throw error;
+              reason = error.code;
+            }
+          }
+          if (reason) {
+            check();
+            result = await correct(result, text + "\n上次输出未通过格式校验（" + reason
+              + "）。按以上完整资料重新输出同一批设计，只修正结构和缺项。逐镜核对下方模板中的镜号。", shape);
+          }
+        }
+        if (!row(result) || result.success !== true || !row(result.data)) return rejected;
+        if (!review) verifyRaw(name, ids, { result: result.data });
+        verified = result.data;
+        return result;
+      } catch (error) {
+        if (error instanceof CinematicSkillError) failure = error;
+        return rejected;
+      }
+    };
+    return privateEngine;
+  };
+  const response = await Reflect.apply(call, local, [prompt.slice(0, end) + rules, schema, fallback,
+    { ...(row(options) ? options : {}), critical: false, maxRetries: 1 }]);
+  if (failure) throw failure;
+  if (!verified || response?.degraded || response?.result !== verified) return failed("DESIGN_RESPONSE_UNVERIFIED", name);
+  return response;
+}
+
 /** Install on the private Phase 2 receiver only. Preserve native parallelism,
  * including the dedicated silent transport and its original evidence checks. */
 export async function runVerifiedDesign(phase: Row, execute: (this: Row, state: Row) => Promise<Row>, state: Row,
-    silent = false, metadata?: unknown) {
+    silent = false, metadata?: unknown, portrait = false) {
   const agents = phase.agents;
   if (!row(agents) || !row(state.result) || !Array.isArray(state.shots)) return failed("DESIGN_PHASE_INVALID", "缺少原始分镜或设计器");
   const output = state.result;
@@ -157,12 +262,15 @@ export async function runVerifiedDesign(phase: Row, execute: (this: Row, state: 
           return at < 0 ? prompt + context : prompt.slice(0, at) + context + prompt.slice(at);
         };
       }
-      if (!review && typeof call === "function" && typeof build === "function") {
+      const measured = portrait && !silent;
+      if (measured && (typeof call !== "function" || typeof build !== "function")) return failed("DESIGN_AGENT_INVALID", name);
+      if ((!review || measured) && typeof call === "function" && typeof build === "function") {
         receiver._callLLM = async function(this: Row, ...args: unknown[]) {
           verify();
           try {
-            const reply = await Reflect.apply(call, this, args);
-            verifyRaw(name, batch, reply);
+            const reply = measured ? await portraitDesign(this, call, args, name, batch, verify)
+              : await Reflect.apply(call, this, args);
+            if (!review) verifyRaw(name, batch, reply);
             return reply;
           } catch (error) { failure ??= error; throw error; }
         };

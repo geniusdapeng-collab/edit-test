@@ -18,28 +18,35 @@ type BudgetLimits = { profile?: never; caps: TaskCaps }
   | { profile: WorkflowBudgetProfile; caps: WorkflowTaskCaps };
 type Header = { schema: typeof JOURNAL_SCHEMA | typeof BOUND_SCHEMA; type: "open"; task: string; port: number; at: number;
   scope: BudgetScope; approval?: Approval } & BudgetLimits;
-// Only this reviewed price day is allowed. Never infer future tariffs from the clock.
+// Only individually reviewed pricing dates are allowed. Never infer future tariffs from the clock.
 // https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
-const WEEKEND_RATE = Object.freeze({ day: "2026-12-13", model: "deepseek-flash",
-  cnyPerMillionMiss: 1, cnyPerMillionHit: 0.02, cnyPerMillionOutput: 4 });
-const WEEKEND_START = Date.parse(WEEKEND_RATE.day + "T00:00:00+08:00");
-const WEEKEND_CUTOFF = WEEKEND_START + 23 * 3_600_000;
+function reviewedWindow(day: "2026-12-13" | "2026-12-19") {
+  const rate = Object.freeze({ day, model: "deepseek-flash",
+    cnyPerMillionMiss: 1, cnyPerMillionHit: 0.02, cnyPerMillionOutput: 4 });
+  const start = Date.parse(day + "T00:00:00+08:00");
+  return Object.freeze({ rate, start, cutoff: start + 23 * 3_600_000 });
+}
+const originalWindow = reviewedWindow("2026-12-13");
+const reviewedWindows = [originalWindow, reviewedWindow("2026-12-19")];
+type WeekendWindow = ReturnType<typeof reviewedWindow>;
 const WEEKEND_TIMEOUT_MS = 300_000;
-function weekendAdmission(at: number): boolean {
+// The old one-shot allocation and expired-ticket paths stay bound to their original date.
+function weekendAdmission(at: number, window: WeekendWindow = originalWindow): boolean {
   const weekday = new Date(at + 8 * 3_600_000).getUTCDay();
-  return safeInteger(at, WEEKEND_START) && at < WEEKEND_CUTOFF && (weekday === 0 || weekday === 6)
-    && at + WEEKEND_TIMEOUT_MS < WEEKEND_START + 86_400_000;
+  return safeInteger(at, window.start) && at < window.cutoff && (weekday === 0 || weekday === 6)
+    && at + WEEKEND_TIMEOUT_MS < window.start + 86_400_000;
 }
 
 function weekendReceipt(begin: number, at: number): boolean {
-  return weekendAdmission(begin) && safeInteger(at, begin) && at <= begin + WEEKEND_TIMEOUT_MS;
+  return reviewedWindows.some(window => weekendAdmission(begin, window))
+    && safeInteger(at, begin) && at <= begin + WEEKEND_TIMEOUT_MS;
 }
 
 // Integer ceiling composes: ceil(ceil(peak micro-CNY) / 2) = ceil(peak / 2).
 const costAtRate = (peak: number, weekend: boolean) => weekend ? Math.ceil(peak / 2) : peak;
 
 type Reserve = { hash: string; wireSha256: string; at: number; claim: Claim } &
-  ({ type: "reserve" } | { type: "reserve-weekend"; rate: typeof WEEKEND_RATE });
+  ({ type: "reserve" } | { type: "reserve-weekend"; rate: WeekendWindow["rate"] });
 type Ack = { type: "ack"; hash: string; at: number; taskId: string };
 type Settle = { type: "settle" | "settle-weekend"; hash: string; at: number; usage: Settlement };
 type Freeze = { type: "freeze"; hash: string; at: number; reason: string };
@@ -345,10 +352,12 @@ function parseEvent(raw: string, capped: boolean): Event {
   const row: unknown = JSON.parse(raw);
   check(record(row) && safeHash(row.hash) && safeInteger(row.at, 1), "BUDGET_JOURNAL_INVALID", 503);
   if (row.type === "reserve-weekend") {
-    check(capped && safeHash(row.wireSha256) && validateClaim(row.claim, true) && row.claim.kind === "llm"
-      && Object.keys(row.claim).length === 4 && weekendAdmission(row.at) && JSON.stringify(row.rate) === JSON.stringify(WEEKEND_RATE)
+    const at = row.at;
+    const window = reviewedWindows.find(candidate => weekendAdmission(at, candidate));
+    check(window && capped && safeHash(row.wireSha256) && validateClaim(row.claim, true) && row.claim.kind === "llm"
+      && Object.keys(row.claim).length === 4 && JSON.stringify(row.rate) === JSON.stringify(window.rate)
       && Object.keys(row).length === 6 && JSON.stringify(row) === raw, "BUDGET_JOURNAL_INVALID", 503);
-    return { type: row.type, hash: row.hash, wireSha256: row.wireSha256, at: row.at, claim: row.claim, rate: WEEKEND_RATE };
+    return { type: row.type, hash: row.hash, wireSha256: row.wireSha256, at, claim: row.claim, rate: window.rate };
   }
   if (row.type === "reserve" && row.rate === undefined && safeHash(row.wireSha256) && validateClaim(row.claim, capped)) {
     return { type: row.type, hash: row.hash, wireSha256: row.wireSha256, at: row.at, claim: row.claim };
@@ -424,7 +433,7 @@ export class BudgetJournal {
   private writeFailed = false;
 
   private constructor(private readonly fd: number, private readonly header: Header, private readonly now: () => number,
-    private readonly path: string, private journalSize: number, private readonly weekend: boolean) {}
+    private readonly path: string, private journalSize: number, private readonly weekend?: WeekendWindow) {}
 
   static open(path: string, port: number, task: string, scope: BudgetScope, now: () => number, profile: BudgetProfile = "case",
     approvedMicroCny: number | null = null, textOnly = false, retainUnknownCostPath?: string, flashWeekendCst?: string,
@@ -452,9 +461,9 @@ export class BudgetJournal {
     const pendingRebalance = rebalance === undefined ? undefined : readChange(rebalance, validRebalance, "BUDGET_REBALANCE_INVALID");
     const pendingIncrease = increase === undefined ? undefined : readChange(increase, validIncrease, "BUDGET_INCREASE_INVALID");
     const pendingAllocation = allocation === undefined ? undefined : readChange(allocation, validAllocation, "BUDGET_ALLOCATION_INVALID");
-    const weekend = flashWeekendCst !== undefined;
-    if (weekend) check(flashWeekendCst === WEEKEND_RATE.day && DEEPSEEK_MODEL === WEEKEND_RATE.model
-      && profile === "workflow-v2" && textOnly && approvedMicroCny !== null && weekendAdmission(now()),
+    const weekend = reviewedWindows.find(candidate => candidate.rate.day === flashWeekendCst);
+    if (flashWeekendCst !== undefined) check(weekend && DEEPSEEK_MODEL === weekend.rate.model
+      && profile === "workflow-v2" && textOnly && approvedMicroCny !== null && weekendAdmission(now(), weekend),
       "BUDGET_FLASH_WEEKEND_INVALID", 503);
     check(approvedMicroCny === null || safeInteger(approvedMicroCny, 1), "BUDGET_APPROVED_CNY_INVALID", 503);
     const approval = approvedMicroCny === null && !textOnly ? undefined : { approvedMicroCny, textOnly };
@@ -572,21 +581,21 @@ export class BudgetJournal {
       if (pendingFinal) {
         const event: FinalWindow = { type: "final-text-window", ...pendingFinal };
         journal.verifyFinal(event, digest(bytes), finalWindow?.sha256, rebalance?.sha256, allocation?.sha256, latestAt);
-        check(weekend && !journal.expired, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
+        check(weekend === originalWindow && !journal.expired, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
         journal.write(event);
       }
       if (finalWindow) check(journal.finalWindow, "BUDGET_FINAL_WINDOW_MISMATCH", 503);
       if (pendingReview) {
         const event: ReviewRenewal = { type: "expired-prompt-review", ...pendingReview };
         journal.verifyReview(event, digest(bytes), renewal?.sha256, finalWindow?.sha256, latestAt);
-        check(weekend && !journal.expired, "BUDGET_REVIEW_MISMATCH", 503);
+        check(weekend === originalWindow && !journal.expired, "BUDGET_REVIEW_MISMATCH", 503);
         journal.write(event);
       }
       if (renewal) check(journal.review, "BUDGET_REVIEW_MISMATCH", 503);
       if (pendingCorrection) {
         const event: Correction = { type: "camera-review-evidence", ...pendingCorrection };
         journal.verifyCorrection(event, digest(bytes), correction?.sha256, renewal?.sha256, latestAt);
-        check(weekend && !journal.expired, "BUDGET_CORRECTION_MISMATCH", 503);
+        check(weekend === originalWindow && !journal.expired, "BUDGET_CORRECTION_MISMATCH", 503);
         journal.write(event);
       }
       if (correction) check(journal.correction, "BUDGET_CORRECTION_MISMATCH", 503);
@@ -653,7 +662,7 @@ export class BudgetJournal {
       ? !this.corrected && this.review?.shots.find(x => x.shotId === this.correction?.shotId)
       : this.review?.shots[this.reviewed];
     check(target && this.review, "BUDGET_REVIEW_EXHAUSTED", 429);
-    check(weekend && at >= (this.correction?.at ?? this.review.at) && hash === digest(DEEPSEEK_CHAT_PATH + "\n" + wire)
+    check(weekend && weekendAdmission(at) && at >= (this.correction?.at ?? this.review.at) && hash === digest(DEEPSEEK_CHAT_PATH + "\n" + wire)
       && this.counters().usage.reservedMicroCny === this.retained?.maxMicroCny, "BUDGET_REVIEW_SCOPE", 403);
     return target;
   }
@@ -680,7 +689,7 @@ export class BudgetJournal {
 
   private verifyLastReservation(weekend: boolean, at: number, amount: number): void {
     check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
-    check(weekend && this.finalWindow && at >= this.finalWindow.at && this.retained
+    check(weekend && weekendAdmission(at) && this.finalWindow && at >= this.finalWindow.at && this.retained
       && amount === costAtRate(this.retained.maxMicroCny, true), "BUDGET_FINAL_WINDOW_MISMATCH", 503);
   }
 
@@ -836,7 +845,7 @@ export class BudgetJournal {
   get expired(): boolean {
     if (this.weekend) {
       const at = this.now();
-      if (!weekendAdmission(at) || at < this.header.at) return true;
+      if (!weekendAdmission(at, this.weekend) || at < this.header.at) return true;
     }
     const deadline = this.deadline;
     return deadline !== null && (this.now() < this.header.at || this.now() >= deadline);
@@ -850,7 +859,7 @@ export class BudgetJournal {
     check(!this.frozen, "BUDGET_FROZEN", 423);
     check(!this.expired, "BUDGET_DEADLINE_EXCEEDED", 423);
     if (this.review) {
-      const target = this.verifyReviewSlot(this.weekend, this.now(), hash, wireSha256);
+      const target = this.verifyReviewSlot(!!this.weekend, this.now(), hash, wireSha256);
       check(validReviewBody(body, this.review, target, this.correction)
         && digest(JSON.stringify(body)) === wireSha256, "BUDGET_REVIEW_SCOPE", 403);
     } else check(!this.finalUsed, "BUDGET_FINAL_WINDOW_USED", 429);
@@ -860,7 +869,7 @@ export class BudgetJournal {
     const approved = this.currentLimit;
     if (this.header.approval?.textOnly) check(claim.kind === "llm", "BUDGET_MEDIA_DISABLED", 403);
     if (approved !== null) {
-      const microCny = costAtRate(approvedReservation(claim), this.weekend);
+      const microCny = costAtRate(approvedReservation(claim), !!this.weekend);
       check(safeInteger(microCny, 1) && microCny <= approved - usage.microCny, "BUDGET_CNY_EXCEEDED", 429);
       claim = { ...claim, microCny };
     }
@@ -890,11 +899,11 @@ export class BudgetJournal {
       check(usage.microCny + claim.microCny <= this.header.caps.microCny, "BUDGET_CNY_EXCEEDED", 429);
     }
     const at = this.now();
-    if (this.review) this.verifyReviewSlot(this.weekend, at, hash, wireSha256);
-    else if (this.finalWindow) this.verifyLastReservation(this.weekend, at, claim.microCny);
+    if (this.review) this.verifyReviewSlot(!!this.weekend, at, hash, wireSha256);
+    else if (this.finalWindow) this.verifyLastReservation(!!this.weekend, at, claim.microCny);
     if (this.weekend) {
-      check(at >= this.header.at && weekendAdmission(at), "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
-      this.write({ type: "reserve-weekend", hash, wireSha256, at, claim, rate: WEEKEND_RATE });
+      check(at >= this.header.at && weekendAdmission(at, this.weekend), "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
+      this.write({ type: "reserve-weekend", hash, wireSha256, at, claim, rate: this.weekend.rate });
     } else this.write({ type: "reserve", hash, wireSha256, at, claim });
   }
 
@@ -903,7 +912,7 @@ export class BudgetJournal {
     const begin = this.find(hash)?.weekendAt;
     if (begin === undefined) return requestedMs;
     const now = this.now();
-    check(weekendAdmission(now) && now >= begin && now < begin + WEEKEND_TIMEOUT_MS,
+    check(this.weekend && weekendAdmission(now, this.weekend) && now >= begin && now < begin + WEEKEND_TIMEOUT_MS,
       "BUDGET_FLASH_WEEKEND_EXPIRED", 423);
     return Math.min(requestedMs, begin + WEEKEND_TIMEOUT_MS - now);
   }
@@ -973,7 +982,7 @@ export class BudgetJournal {
     const holds = requests.filter((entry) => !entry.usage);
     const approvedMicroCny = this.currentLimit;
     return { schema: JOURNAL_SCHEMA, task: this.header.task, openedAt: this.header.at, deadlineAt: this.deadline,
-      ...(this.weekend ? { flashWeekendCst: WEEKEND_RATE.day, flashWeekendCutoffAt: WEEKEND_CUTOFF } : {}),
+      ...(this.weekend ? { flashWeekendCst: this.weekend.rate.day, flashWeekendCutoffAt: this.weekend.cutoff } : {}),
       ...(this.header.approval ? { journalSchema: this.header.schema, textOnly: this.header.approval.textOnly, approvedMicroCny,
         remainingMicroCny: approvedMicroCny === null ? null : Math.max(0, approvedMicroCny - usage.microCny) } : {}),
       state: frozen ? "frozen" : expired ? "expired" : holds.length ? "held" : "live",

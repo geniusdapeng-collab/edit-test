@@ -1,3 +1,5 @@
+import { narrativeShotControls } from "./narrative-shot-controls.js";
+import { controlTime, masterDuration, narrativeBriefDirections, narrativeDelivery } from "./narrative-production-facts.js";
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { normalizePrdProductionProfile } from "./prd-authority.js";
@@ -136,6 +138,9 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
   const directions = [
     "本次 G3 已审场景是创作依据。受众假设和通用示例不能新增情节、台词、人物、片名或导演。",
     "客户原文 " + JSON.stringify(typeof metadata.customerOriginalIntent === "string" ? metadata.customerOriginalIntent : ""),
+    narrativeBriefDirections(brief),
+    ...Object.values(narrativeDelivery(brief, text(metadata.customerOriginalIntent))),
+    "严格区分人物出镜与画外叙述，音效依据可见动作或明确画外声。dialogue 只写实际原句，声源、时点、可用时长写入 audioRequirements。",
     "唯一人物档案 " + JSON.stringify({ characterId, name, appearance, costume }),
     "逐场出镜要求 " + JSON.stringify(plan), rule,
     "画面只有唯一档案角色，逐场遵守 visible。为 false 时不得出现人物、身体局部或人影。画外叙述不占出镜名额。",
@@ -155,6 +160,16 @@ interface ShotBounds {
 
 // Bounds are not a shot plan. Preserve fractional scene beats and all raw
 // camera hints. Only the writer and the final projection choose actual cuts.
+function orderedControls(metadata: RecordValue, scenes: RecordValue[]) {
+  const shots = narrativeShotControls(metadata);
+  if (!shots) return;
+  if (shots.length !== scenes.length || shots.some((shot, i) => scenes[i]!.duration !== shot.duration
+    || scenes[i]!.id !== (i === 0 ? "opening" : i === shots.length - 1 ? "ending" : "scene-" + i))) {
+    throw new Error("NARRATIVE_SCENE_BINDING_INVALID: 精控与 G3 的场次、顺序或时长不一致");
+  }
+  return shots;
+}
+
 function estimateCapacity(seconds: number, bounds: ShotBounds): string | undefined {
   const { minShotSeconds: min, maxShotSeconds: max } = bounds;
   if (!Number.isSafeInteger(min) || min < 1 || !Number.isSafeInteger(max) || max < min) {
@@ -173,6 +188,7 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
   const scenes = contractScenes(metadata);
   const portrait = realPortraitPlan(metadata, scenes);
   if (!scenes.length) return generator;
+  const controls = orderedControls(metadata, scenes);
   const agent = generator.agent3;
   if (!isRecord(agent) || typeof agent._buildPrompt !== "function") throw new Error("NARRATIVE_PRODUCTION_AGENT_UNAVAILABLE");
   const build = agent._buildPrompt;
@@ -191,7 +207,10 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
     "场景详情已含首尾。按方括号内的编号写 sceneId，场景和 shotMapping 各一项对应一个编号。不要增删场景。",
     "两组数组按以下顺序使用同一批带双引号的字符串编号，逐项原样复制 sceneId，补齐各自要求的其余字段。"
       + JSON.stringify(scenes.map((_, index) => ({ sceneId: productionId(index) }))),
-    bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
+    controls ? "精控逐镜表是已指定的切点。按序逐场对应，estimatedShots 只能为 1，shotBreakdownHint 只填一个。"
+      + "按原时段设置 timeOfDay，继承光向、台词原句、音源、动作起止及次数，空值不编对白。"
+      + JSON.stringify(controls.map((shot, i) => ({ ...shot, sceneId: productionId(i) })))
+      : bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
     portrait?.directions,
     portrait ? "" : resolveSpeechDirection(metadata.brief, text(metadata.customerOriginalIntent)).instruction,
@@ -234,7 +253,7 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
       const props = list(scene.props).filter(isRecord).map(prop=>text(prop.description)).filter(Boolean);
       const actions = list(scene.actions).filter(isRecord).map(action=>text(action.description)).filter(Boolean);
       const range = bounds && typeof scene.duration === "number" ? estimateCapacity(scene.duration, bounds) : undefined;
-      const hint = !bounds ? "" : range ? "独立拆镜容量 " + range + "。" : "不足独立拆镜，保留动作供编剧结合相邻场次安排。";
+      const hint = controls ? "本场只生成一镜。" : !bounds ? "" : range ? "独立拆镜容量 " + range + "。" : "不足独立拆镜，保留动作供编剧结合相邻场次安排。";
       return { duration: scene.duration,
         purpose: "[" + productionId(index) + "] " + hint + (beat ? "情绪节点 " + beat + "。" : "") + text(scene.purpose)
           + (props.length ? "。物件：" + props.join("、") : "") + "。动作：" + actions.join("、") };
@@ -354,8 +373,12 @@ export function normalizeNarrativePrdContract(
     const orderedScenes = brief.videoModelId === "happywan" ? orderedProductionRows(previousScenes, scenes, "scenes") : null;
     const hints = brief.videoModelId === "happywan" ? orderedProductionRows(previousMapping, scenes, "shotMapping") : null;
     if (orderedScenes) changes.push("scene-sound-bound-by-id");
+    const controls = orderedControls(metadata, scenes);
     const normalizedScenes = scenes.map((scene, index) => {
       const previous = orderedScenes?.[index] ?? previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
+      const control = controls?.[index];
+      const time = control && controlTime(control.scene);
+      if (control) changes.push("controlled-scene-facts-bound");
       const keyElements = list(scene.keyElements).map(text).filter(Boolean);
       const props = list(scene.props).filter(isRecord);
       const actions = list(scene.actions).filter(isRecord);
@@ -363,6 +386,8 @@ export function normalizeNarrativePrdContract(
         ...previous,
         sceneId: text(scene.id),
         sequence: index + 1,
+        ...(time ? { timeOfDay: time } : {}),
+        ...(control ? { dialogue: control.line ?? "" } : {}),
         duration: Number(scene.duration),
         purpose: text(scene.purpose),
         setting: keyElements.join("；"),
@@ -378,7 +403,12 @@ export function normalizeNarrativePrdContract(
     });
     const mapping = scenes.map((scene, index) => {
       const previous = hints?.[index] ?? previousMapping.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousMapping[index] ?? {};
-      return { ...previous, sceneId: text(scene.id) };
+      if (!controls) return { ...previous, sceneId: text(scene.id) };
+      // A supplied shot is one generation. A list of competing guesses
+      // is not a decision on the shot's framing.
+      const hint = list(previous.shotBreakdownHint);
+      return { ...previous, sceneId: text(scene.id), estimatedShots: 1,
+        shotBreakdownHint: hint.length === 1 ? hint : [] };
     });
     if (JSON.stringify(previousScenes) !== JSON.stringify(normalizedScenes)
       || JSON.stringify(scenePlan.shotMapping) !== JSON.stringify(mapping)) {
@@ -427,11 +457,20 @@ export function normalizeNarrativePrdContract(
     positioning.resolution = profile.resolution;
     positioning.frameRate = profile.frameRate;
     master[0]!.spec = `MP4/H.264, ${profile.resolution}, ${profile.frameRate}fps`;
+    const { overlay, subtitles } = narrativeDelivery(brief, text(metadata.customerOriginalIntent));
+    if (overlay) {
+      const existing = deliverables.filter(item => item.item === "cover_overlay");
+      if (existing.length > 1 || existing.some(item => item.spec !== overlay || item.priority !== "required")) {
+        throw new Error("NARRATIVE_DELIVERY_CONFLICT: 首镜叠加与本次制作要求不一致");
+      }
+      if (!existing.length) deliverables.push({ item: "cover_overlay", priority: "required", spec: overlay });
+      changes.push("cover-overlay-timing-bound");
+    }
     if (profile.subtitleMode === "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
       deliverables.push({ item: "subtitle_policy", priority: "required", spec: "无字幕，不烧录、不旁挂" });
     }
     if (profile.subtitleMode && profile.subtitleMode !== "none" && !deliverables.some(item => /subtitle/i.test(text(item.item)))) {
-      deliverables.push({item:"subtitle_policy", priority:"required", spec: "后期按 " + profile.subtitleMode + " 验收，逐句核对原文、起止和安全区，不在原片生成可读字"});
+      deliverables.push({item:"subtitle_policy", priority:"required", spec: subtitles || "后期按 " + profile.subtitleMode + " 验收，逐句核对原文、起止和安全区，不在原片生成可读字"});
     }
     const post = text(brief.requirements).split(/[。；\n]/u).filter(line => /后期|混音|烧录|旁挂/u.test(line));
     if (post.length) {
@@ -504,6 +543,20 @@ export function normalizeNarrativePrdContract(
   }
 
   const productionConstraints = isRecord(prd.productionConstraints) ? prd.productionConstraints : {};
+  if (brief.videoModelId === "happywan" && Number.isSafeInteger(duration)) {
+    // The native constraint writer copies generated risk prose into G4.
+    // Project only the master duration before review. Keep the source intact.
+    for (const key of ["businessConstraints", "technicalConstraints"]) {
+      if (!Array.isArray(productionConstraints[key])) continue;
+      productionConstraints[key] = productionConstraints[key].map(value => {
+        if (typeof value !== "string" || /^(?:用户要求|客户原文)[：:]/u.test(value)
+          || [metadata.customerOriginalIntent, brief.requirements, brief.description].some(v => text(v).includes(value))) return value;
+        const projected = masterDuration(value, duration);
+        if (value !== projected) changes.push("generated-master-duration-bound");
+        return projected;
+      });
+    }
+  }
   const portrait = realPortraitPlan(metadata, scenes);
   if (portrait) {
     const bounds = productionConstraints.modelCapabilityBounds;

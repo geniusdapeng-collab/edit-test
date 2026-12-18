@@ -1746,7 +1746,7 @@ function screenplaySpeech(prompt: string, direction: SpeechDirection, metadata: 
   if (isPlainObject(plan) && Array.isArray(plan.scenes)) {
     const lines = plan.scenes.flatMap(scene => isPlainObject(scene) && typeof scene.dialogue === "string"
       ? [{ sceneId: scene.sceneId, dialogue: scene.dialogue }] : []);
-    if (lines.length) result += "\n本次 PRD 的分场台词如下。原句按场次逐字保留，拆镜不重复。空值保留本场留白。\n"
+    if (lines.length) result += "\n本次 PRD 的分场台词如下。原句按场次逐字保留，每句只在相应镜内出现一次。空值保留本场留白。\n"
       + JSON.stringify(lines);
   }
   return result;
@@ -2036,7 +2036,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       }
     };
     let result = projectOnce(true);
-    if (!result.ok && planningMode && result.reason !== "capacity-below-target" && records.length * minShot <= Number(targetSeconds)) {
+    if (!result.ok && planningMode && !timing?.controlled && result.reason !== "capacity-below-target" && records.length * minShot <= Number(targetSeconds)) {
       // 规划阶段：台词尚未精简，硬下限常不可满足——先保守恒与能力区间，交由执行阶段强制下限
       emit({
         kind: "infeasible",
@@ -2060,6 +2060,7 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
       log(`[vendor-compat] 时长投影 INFEASIBLE（${source}）：${result.suggestions.join("；")}`);
       throw new Error(`DURATION_PROJECTION_INFEASIBLE: ${source}: ${result.reason}: ${result.suggestions.join("；")}`);
     }
+    timing?.assertControlledProjection(result.entries);
     const applied = applyProjectedDurations(
       records.map((record, index) => ({ ...record, shotId: idOf(record, `${kindLabel}-${index + 1}`) })),
       result.entries
@@ -2155,7 +2156,20 @@ export function installVendorDurationProjectionBridge(options: DurationProjectio
           const systemPrompt = direction
             ? screenplaySystemSpeech(request.systemPrompt, direction, Boolean(policy.frozenSegments))
             : bindSilentScreenplaySystemPrompt(request.systemPrompt, Boolean(policy.frozenSegments));
-          return engine.generate(prompt, { ...request, systemPrompt });
+          if (!policy.narrativeTiming) return engine.generate(prompt, { ...request, systemPrompt });
+          // Apply only on the native writer receiver. Never search or change
+          // story text, and never let an example override the approved cut.
+          const controlled = policy.narrativeTiming.controlled;
+          const system = systemPrompt.split("\n").map(line => {
+            if (line.startsWith("1. 好故事是短片的灵魂")) return "1. 用已审场景的动作和变化贯穿全片，不强加绝境、冲突或额外事件。";
+            if (controlled && line.startsWith("4. 场景时长按情感权重分配")) return "4. 沿用逐镜精控的镜号、顺序、切点与时长，在本镜内安排节奏。";
+            if (line.startsWith("6. scenes[0]")) return "6. 首场 scene_type 为 opening，按已审内容展现开场事件。";
+            return line;
+          }).join("\n");
+          return engine.generate(prompt + "\n只返回一个剧本 JSON 对象，包含 meta 和 structure.scenes 数组。"
+            + (controlled ? "逐镜按对应精控镜号与起止秒各输出一次。" : "按场景原序覆盖各段，逐镜编号不重复。")
+            + "字符串内用中文引号，复核英文逗号与括号。对象结束即停止，不输出第二份、附注或自检记录。",
+            { ...request, systemPrompt: system, forceJson: true });
         },
       } } });
       return Reflect.apply(call, receiver, args);
@@ -2729,7 +2743,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
       const silent = policy.narrative && policy.speechPolicy === "none" && noCastNarrative(metadata);
       return runVerifiedDesign(this, function(this: FusionRecord, input: FusionRecord) {
         return silent ? runSilentAudioPhase(this, executePhase2, input) : Reflect.apply(executePhase2, this, [input]);
-      }, state, silent, metadata);
+      }, state, silent, metadata, policy.narrativeTiming instanceof NarrativePortraitTiming);
     };
     prototype.execute = async function executeHostPhase3(this: FusionPhase, state: FusionRecord): Promise<FusionRecord> {
       const start = Date.now();
@@ -2806,8 +2820,8 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           bindSpokenFusion(scoped, speech, Boolean(evidence.portraitFusion));
           evidence.speechDirectionHash = speechFusionHash(speech);
         }
-        if (controls && !evidence.actorRefinement) bindSingleShotFusion(scoped, false, controls.guidance);
-        bindFusionStop(scoped, !!evidence.actorRefinement || !!controls);
+        if (controls && !evidence.actorRefinement) bindSingleShotFusion(scoped, false, controls.guidance, !!evidence.portraitFusion);
+        bindFusionStop(scoped, !!evidence.actorRefinement || !!controls, !!evidence.portraitFusion);
         if (this.healthMonitor) {
           this.healthMonitor.setLongTaskMode("ProductionEngine", true, remaining());
           healthEnabled = true;
@@ -2830,7 +2844,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
           ...(controls ? { controlsHash: controls.digest } : {}),
           ...(silentNarrative ? { speechPolicy: "none" } : {}),
           ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
-          ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
+          ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: 2 } : {}),
           ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) });
         bindMarketingFusionCheckpoint(scoped, blueprintHash, shots, {
           blueprint, registryHash,
@@ -2840,7 +2854,7 @@ export function installVendorPhase3FusionBridge(options: { log?: (line: string) 
             ...(controls ? { controlsHash: controls.digest } : {}),
             ...(silentNarrative ? { speechPolicy: "none" } : {}),
             ...(speech ? { speechDirectionHash: evidence.speechDirectionHash } : {}),
-            ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion } : {}),
+            ...(evidence.portraitFusion ? { portraitFusion: evidence.portraitFusion, portraitWritingRevision: 2 } : {}),
             ...(evidence.actorRefinement ? { noCastFusion: evidence.derivedFields ? "v4-fixed" : "v4" } : {}) },
         });
         const pfResult = await scoped.process(this.cloneShots(shots), blueprint, { checkpointManager: this.checkpointManager, blueprintHash });

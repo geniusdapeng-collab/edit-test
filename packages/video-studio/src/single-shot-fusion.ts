@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { nativeReasonBlankJson, nativeReasonFailure } from "./llm-adapter.js";
+import { nativeProductionResponseCurrent, nativeReasonBlankJson, nativeReasonFailure } from "./llm-adapter.js";
+import { productionCorrection } from "./production-correction.js";
 import { parseStrictSceneJsonObject } from "./scene-json-comma-recovery.js";
 
 type Row = Record<string, unknown>;
@@ -158,10 +159,10 @@ export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = 
   };
 }
 
-/** Applied only to the current silent no-cast or explicitly controlled receiver, after the normal
+/** Applied only to the current no-cast, portrait or explicitly controlled receiver, after the normal
  * deadline bridge. A failure must not cause the vendor's truncated fallback
  * or the following shot to issue another billable request. */
-export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisions?: ReadonlyMap<string, Row>) {
+export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisions?: ReadonlyMap<string, Row>, portrait = false) {
   const getter = scoped._getLLMEngine;
   const process = scoped.process;
   if (typeof getter !== "function" || typeof process !== "function") throw new Error("FUSION_SINGLE_AGENT_INVALID");
@@ -199,15 +200,29 @@ export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisio
     const privateEngine = Object.create(engine) as Row;
     privateEngine.reasonStructured = async (prompt: unknown, schema: unknown, options: unknown) => {
       if (failure) return rejected();
-      if (!row(schema) || !Object.hasOwn(schema, "shots")) return Reflect.apply(send, engine, [prompt, schema, options]);
+      const targeted = portrait && row(schema) && typeof schema.shotId === "string" && row(schema.fields);
+      if (!row(schema) || !Object.hasOwn(schema, "shots") && !targeted) return Reflect.apply(send, engine, [prompt, schema, options]);
       try {
+        const dispatch = (text: string, shape: Row, opts: Row) => Reflect.apply(send, engine, [text, shape, opts]);
+        if (targeted) {
+          const id = String(schema.shotId);
+          const baseline = verified.get(id);
+          if (!baseline || typeof prompt !== "string" || !row(options)) throw new Error("FUSION_SINGLE_FILL_UNBOUND");
+          verified.delete(id);
+          return await portraitFill(dispatch, prompt, id, schema.fields as Row, baseline, options);
+        }
         const request = singleShotRequest(prompt, schema, deriveAbsence, decisions);
         if (sent.has(request.shotId)) throw new Error("FUSION_SINGLE_DUPLICATE");
         sent.add(request.shotId);
-        const result = await Reflect.apply(send, engine, [request.prompt, request.schema, options]);
-        const full = await request.complete(result, async (text, shape) =>
-          Reflect.apply(send, engine, [text, shape, { ...(row(options) ? options : {}), maxRetries: 1 }]));
-        if (decisions) verified.set(request.shotId, structuredClone(full.data.shots[0]!.fields));
+        const opts = row(options) ? options : {};
+        const correct = portrait ? productionCorrection(dispatch, opts) : undefined;
+        const result = await dispatch(request.prompt, request.schema, opts);
+        if (portrait && !nativeProductionResponseCurrent(result)) throw new Error("FUSION_SINGLE_UNMEASURED");
+        const full = correct && nativeReasonFailure(result) === "json-syntax"
+          ? request.unpack(await correct(result, request.prompt + "\n上次 JSON 语法错误。仅修正格式，逐键检查引号、逗号和闭合符号。", request.schema))
+          : await request.complete(result, (text, shape) => correct
+            ? correct(result, text, shape) : dispatch(text, shape, { ...opts, maxRetries: 1 }));
+        if (decisions || portrait) verified.set(request.shotId, structuredClone(full.data.shots[0]!.fields));
         return full;
       } catch (error) {
         const code = error instanceof Error && /^FUSION_SINGLE_[A-Z_]+$/u.test(error.message)
@@ -230,11 +245,57 @@ const minimum = {
   timeline: 200, director_instruction: 80, color_palette: 80, depth_of_field: 80, audio: 100,
 };
 
+// Native completeness still selects the fields that need length repair.
+// The batch example in its system prefix contradicts the targeted schema.
+// Adapt just that prefix and keep the supplied shot and all portrait rules.
+async function portraitFill(send: (text: string, shape: Row, opts: Row) => Promise<unknown>, prompt: string,
+    shotId: string, fields: Row, baseline: Row, options: Row) {
+  const limits: Record<string, number> = minimum;
+  const short = (key: string, value: unknown) => typeof value !== "string" || value.trim().length < (limits[key] ?? 1);
+  const keys = Object.keys(fields);
+  if (!keys.length || keys.some(key => fields[key] !== "" || !Object.hasOwn(baseline, key) || !short(key, baseline[key]))) {
+    throw new Error("FUSION_SINGLE_FILL_SCOPE");
+  }
+  const marker = "输出严格JSON:" + example;
+  const at = prompt.indexOf(marker);
+  if (at < 0 || at > prompt.indexOf("【25个字段】按此顺序:")) throw new Error("FUSION_SINGLE_TEMPLATE_CHANGED");
+  const instruction = "本次按末尾模板只补一个镜头。顶层只有 shotId 和 fields。fields 内每个键填写一个非空字符串，"
+    + "时间轴也只写字符串。下方字段定义只供参考。保留本镜人物、动作、声源和已审原句。";
+  const source = prompt.slice(0, at) + instruction + prompt.slice(at + marker.length);
+  const message = (scope: string[]) => source + "\n只返回镜号 " + JSON.stringify(shotId)
+    + " 及下列 fields。各项最低字符数为 " + JSON.stringify(Object.fromEntries(scope.map(key => [key, limits[key] ?? 1])))
+    + "。按镜内可见细节与声画关系写足，禁止复制凑字，禁止多填键。";
+  const check = (response: unknown, scope: string[]) => {
+    if (!nativeProductionResponseCurrent(response) || !row(response) || response.success !== true
+      || !row(response.data) || response.data.shotId !== shotId || Object.keys(response.data).length !== 2
+      || !row(response.data.fields)) throw new Error("FUSION_SINGLE_FILL_UNVERIFIED");
+    const values = response.data.fields;
+    if (Object.entries(values).some(([key, value]) => !scope.includes(key) || typeof value !== "string")) {
+      throw new Error("FUSION_SINGLE_FILL_SCOPE");
+    }
+    return { values, missing: scope.filter(key => short(key, values[key])) };
+  };
+  const correct = productionCorrection(send, options);
+  const result = await send(message(keys), { shotId, fields }, options);
+  const first = check(result, keys);
+  if (!first.missing.length) return result;
+  if (first.missing.length > 3) throw new Error("FUSION_SINGLE_FILL_INCOMPLETE");
+  const shape = { shotId, fields: Object.fromEntries(first.missing.map(key => [key, ""])) };
+  const completion = await correct(result, message(first.missing) + "\n上次仅这些字段缺失或不足字数。只修正末尾模板列出的项。", shape);
+  const last = check(completion, first.missing);
+  if (last.missing.length) throw new Error("FUSION_SINGLE_FILL_INCOMPLETE");
+  return { ...result as Row, completion, data: { shotId, fields: { ...first.values, ...last.values } } };
+}
+
 /** A rejected native shot invalidates the batch even if native catch handlers
  * later recover it. Stop before repeat dispatch or writing a rejected draft.
  * Inside one primary request the existing authority still owns any proven,
  * bounded syntax correction and its receipts. */
-export function bindFusionStop(scoped: Row, flatEnvelope: boolean): void {
+export function bindFusionStop(scoped: Row, flatEnvelope: boolean, portrait = false): void {
+  if (portrait && !flatEnvelope) {
+    bindSingleShotFusion(scoped, false, undefined, true);
+    flatEnvelope = true;
+  }
   const batch = scoped._buildBatchPrompt, ensure = scoped._ensureFieldCompleteness;
   const process = scoped.process, fuse = scoped._fuseSingleShot, call = scoped._callLLM;
   if (typeof batch !== "function" || typeof ensure !== "function" || typeof process !== "function"

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
+import { narrativeBriefDirections, narrativeDelivery } from "./narrative-production-facts.js";
 import { marketingVisualStyle } from "./marketing-visual-style.js";
 
 type RecordValue = Record<string, unknown>;
@@ -48,6 +49,8 @@ function portraitThemeRules(metadata: RecordValue): string {
   const duration = Number(brief.duration);
   return [
     portraitContinuity,
+    narrativeBriefDirections(brief),
+    ...Object.values(narrativeDelivery(brief, text(metadata.customerOriginalIntent))),
     "单人授权只允许本次合同中的主角。完整阅读原文、选角和档案。题材从原题与客户创作意图提炼，人物兴趣不能替代题材。",
     "description 只写原创可拍的动作、变化和结果。不复制档案、合同 JSON、需求口径、制作参数或示例。人物资料中的引语不等于指定台词。",
     "dialogue_requirement 写清声源、语言、说话动机与场次。" + resolveSpeechDirection(brief, text(metadata.customerOriginalIntent)).instruction,
@@ -460,7 +463,8 @@ export function normalizeCreativeThemeContract(
       noPerson ? "本片明确无人，不出现人物、人体局部或人物动作" : "",
       route === "marketing" && noPerson ? marketingVisualBoundary : "",
       builtinWardrobeBoundary(metadata),
-      portraitNarrative(metadata) ? portraitContinuity : "",
+      portrait ? portraitContinuity : "",
+      ...(portrait ? Object.values(narrativeDelivery(brief, intent)) : []),
       noPerson ? "" : speech.instruction,
       "不得新增客户原文未提供的导演、影片或作品名",
       marketingStyle?.direction ? "简报视觉风格仅限定摄影手法，不授予素材使用、复刻或人物出镜权限，不证明商品事实" : "",
