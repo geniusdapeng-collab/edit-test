@@ -683,3 +683,33 @@ describe("portrait risk assessment using pinned Responses", () => {
     expect(f.prompts).toHaveLength(0);
   });
 });
+
+describe("portrait risk array bounds", () => {
+  it.each(["chat", "responses"])("groups real constraints at the %s boundary and never copies rejected extras", async route => {
+    if (route === "responses") vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const first = { ...risk, businessConstraints: ["甲", "乙", "丙", "丁", "PRIVATE_REJECTED"] };
+    const grouped = { ...risk, businessConstraints: ["保持原造型、身份和服装", "原镜序和时长不变", "保留指定声源", "按交付表输出"] };
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify(first) }, { text: JSON.stringify(grouped) });
+    await expect(f.run()).resolves.toMatchObject({ riskAssessment: grouped });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+    for (const i of [0, 1]) {
+      const body = raw.body(i);
+      const text = route === "responses" ? body.input : body.messages[1].content;
+      expect(text).toContain("按主题归并");
+      expect(text).toContain("不得遗漏");
+      expect(text).not.toContain("PRIVATE_REJECTED");
+      if (i) {
+        expect(text).toContain("maxItems");
+        expect(text).toContain("校验反馈中的键名不能写进回答");
+      }
+    }
+  });
+  it("does not truncate five constraints or accept a fourth field on correction", async () => {
+    const f = fixture();
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify({ ...risk, businessConstraints: ["一", "二", "三", "四", "五"] }) },
+      { text: JSON.stringify({ ...risk, correctionNote: "已经合并" }) }, { text: JSON.stringify(risk) });
+    await expect(f.run()).rejects.toMatchObject({ details: { keyword: "additionalProperties" } });
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
