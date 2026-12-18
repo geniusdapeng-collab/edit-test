@@ -30,6 +30,14 @@ node --import tsx scripts/tools/codex-video-workflow.mjs --continue --service-po
 
 `--service-post` 仅允许与 `--continue` 同用。即使服务缺少原片凭据，也不会回退到生成模式。该路径只开放本机后期阶段，不向 Film 传供应商凭证、签发私钥或预算网关令牌。全片无配乐时停用 BGM，原声无配乐但后期需加音乐时保留配乐阶段。
 
+### 在首镜叠加封面标题
+
+原单要求在首镜叠字时，将封面设计稿和带透明背景的标题 PNG 放在 `studio-start.json` 同一目录。用上方后期命令同时传入 `--cover-plan` 和 `--cover-title-layer`。设计稿中的 `background.shotId` 填首镜编号，`background.atSec` 设为 `0`，`person.enabled` 设为 `false`，`titleLayerSha256` 填该 PNG 文件的 SHA-256 小写十六进制摘要。
+
+工作流核验并保存两份文件的快照后，自动向 Film 传入 `--cover-hero subject`。这个参数由内部设置，无需在工作流命令中填写。封面和片头共用同一张标题图，首镜原有画面保留，不另叠人物卡。未提供标题图时，独立封面和前置片头沿用原有版式。
+
+回读时核对 `delivery.coverMode=overlay` 和 `delivery.coverVerified=true`。交付清单中 `coverProof.coverFrames` 是标题覆盖的帧数，`coverProof.introSeconds=0` 表示没有增加片长。叠字保留原音轨。
+
 ## 前期失败后如何使用原工作单
 
 先用上面的 `--status` 查询。核对 `projectId`、当前 `runId` 和 `currentAttempt`，再查同一任务的文字生成授权、已用金额、预占和结果不明的费用。普通 `--continue` 遇到失败前期只返回提示，不重新创作。前期已通过时它仍可能进入原有 Film 流程。只查进度应使用 `--status`。
@@ -149,6 +157,7 @@ node --import tsx scripts/tools/render-project.mts --model happywan \
 
 ## 离线回归
 
+- [首镜叠字测试](../scripts/tools/lib/codex-video-film.test.mjs) 用 Film 的设计稿解析器核对首镜、人物层开关及标题图摘要，检查独立封面和前置片头的参数保持不变。
 - [原工作单和服务回执测试](../scripts/tools/lib/service-film-workflow.test.mjs) 使用本机测试服务、一次性密钥、合成视频和真实 Film。覆盖缺签阻断、失败后重试、原件被改、摄影证据移植、权限变更、共享回读以及无配乐指令。运行 `node --import tsx --test scripts/tools/lib/service-film-workflow.test.mjs`。
 - [数据库测试](../apps/server/src/video/production-authority.pg.test.ts) 需要单独建好的测试 PostgreSQL 与测试账号。只在隔离库启用 `RUN_DB_TESTS=1`。附加 `RUN_FILM_DB_TESTS=1` 后，使用本机 FFmpeg 生成多一帧的合成输入，并覆盖真实选卡与导演字段、正式资格、G8、替代供应商网络的回包、轮询、入库、请求摘要、合成和服务端回读。不会证明线上供应商效果或真实扣款。
 - [转场电平](../apps/web/src/extensions/ai-video/tests/film-review-levels.test.ts) 校验显示精度、短窗、无声和无数据。用 `node apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs` 在本机 Chrome 中离线运行[页面回归](../apps/web/src/extensions/ai-video/tests/review-navigation.chrome.mjs)。脚本采用真实导航、交付页与测试数据，隔离登录、远端服务和其他业务页面。输出草稿提示和按钮的字符遮挡、滚动与抽屉焦点、逐镜验片点击结果和截图。入口采用独立行，避免滚动页面的正文经过悬浮按钮下方。

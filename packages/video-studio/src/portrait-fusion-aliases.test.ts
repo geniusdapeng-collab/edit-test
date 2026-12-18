@@ -1,3 +1,7 @@
+import { withRequirementContractScope } from "./requirement-contract-bridge.js";
+import { NarrativePortraitTiming } from "./narrative-portrait.js";
+import { resolveSpeechDirection } from "./speech-direction.js";
+import { installVendorFieldQualityBridge, withVendorDurationProjectionScope } from "./vendor-compat.js";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { bindPortraitFusionAliases, portraitRepairAliases, projectPortraitFusionAliases } from "./portrait-fusion-aliases.js";
@@ -150,5 +154,61 @@ describe("portrait voiceover field quality repairs", () => {
     expect(() => sync.finish({ repaired: { ...source, lighting: "新灯光" },
       actions: [{ method: "llm", fieldEn: "lighting", before: fields.lighting, after: "新灯光" }] }))
       .toThrow("PRD_FIELD_REPAIR_SCOPE");
+  });
+});
+
+describe("native rule and model repair boundaries for controlled voiceovers", () => {
+  const { PRD, RuleRepairer } = require(base + "../field-quality/field-repair-agent.js");
+  const { Severity, IssueType } = require(base + "../field-quality/field-check-agent.js");
+  const issue = (fieldEn: unknown, issueType = IssueType.CONFLICT) => ({
+    fieldEn, severity: Severity.MAJOR, issueType, description: "核对内容", suggestion: "保持一致",
+  });
+  it.each([false, true])("isolates actual batched writes and preserves the diagnostic report, cast=%s", async cast => {
+    const { shot, fields, plan } = fixture(cast);
+    const card = { ...shot, ...fields, fields, cameraMovement: fields.camera_movement };
+    const metadata = { pipelineRoute: { kind: "narrative" }, brief: { videoModelId: "happywan", duration: "6" }, shotControlPlan: plan };
+    const timing = Object.create(NarrativePortraitTiming.prototype, { controlled: { value: true }, approvedNoDialogue: { value: false } });
+    const original = LLMRepairer.prototype.repair;
+    const restore = installVendorFieldQualityBridge();
+    try {
+      await withVendorDurationProjectionScope({ narrativeTiming: timing, speechDirection: resolveSpeechDirection({}) },
+        () => withRequirementContractScope(metadata, async () => {
+          const report = { issues: [
+            issue("fields.cameraMovement"), issue("camera_movement"), issue("lighting, scene"),
+            issue(["shot.colorPalette", "timeline"]), issue("portraits", IssueType.FORMAT_ERROR),
+            issue("dialogue"), issue("character"), issue("shot.duration"), issue("fields.fields.negative"),
+            issue("constructor"), issue("props,unknown"), issue("action"), issue("audio"), issue("constraint"),
+          ] };
+          const before = structuredClone(report);
+          const prd = new PRD({ characters: [{ name: "另一人", nameEn: "demo" }], styleDirection: "浓郁油画" });
+          const first = new RuleRepairer().repair(card, report, prd);
+          expect(first.repaired.portraits).toEqual(fields.portraits);
+          expect(first.repaired.scene).toEqual(fields.scene);
+          expect(first.repaired.character).toEqual(fields.character);
+          const calls: string[] = [];
+          const llm = new LLMRepairer({ reason: async (prompt: string) => {
+            calls.push(prompt);
+            return { success: true, content: JSON.stringify({ repaired_fields: {
+              "fields.cameraMovement": "机位保持不动，拍摄风吹过时的光影变化", lighting: "侧面亮光",
+              color_palette: "冷调", dialogue: "错词", portraits: "other", character: "其他人", scene: "其他景",
+              action: "转身", negative: "错", props: "多余", audio: "对白", constraint: "720p",
+            } }) };
+          } });
+          const result = await llm.repair(first.repaired, report, prd);
+          expect(calls).toHaveLength(1);
+          expect(result.actions.map((a: Row) => a.fieldEn)).toEqual(["camera_movement", "lighting", "color_palette"]);
+          expect(result.repaired.fields.camera_movement).toBe(result.repaired.cameraMovement);
+          for (const key of ["scene", "dialogue", "portraits", "character", "audio", "negative", "props", "action", "constraint"]) {
+            expect(result.repaired.fields[key]).toBe(fields[key]);
+          }
+          expect(report).toEqual(before);
+          expect(projectControlSources(plan, [result.repaired], false)).toHaveLength(1);
+          await llm.repair(card, { issues: [issue("dialogue"), issue(["unknown", "props"]), issue("__proto__")] }, prd);
+          expect(calls).toHaveLength(1);
+          await expect(llm._repairBatch(card, [], ["dialogue"], prd, 100, 1, 1)).rejects.toThrow("PRD_FIELD_REPAIR_SCOPE");
+          expect(() => new RuleRepairer().repair({ ...card, duration: 10 }, report, prd)).toThrow("FUSION_ALIAS_UNVERIFIED");
+        }));
+    } finally { restore(); }
+    expect(LLMRepairer.prototype.repair).toBe(original);
   });
 });
