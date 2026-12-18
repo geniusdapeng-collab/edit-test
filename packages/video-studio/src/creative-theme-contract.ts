@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { noCastNarrative } from "./no-cast-projection.js";
@@ -194,10 +195,28 @@ function explicitAudience(intent: string, brief: RecordValue): string {
   return match?.[1]?.trim() ?? "";
 }
 
-function marketingTone(value: unknown): string {
+function marketingTone(value: unknown, brief: RecordValue): string {
+  // Retain explicit directions verbatim. For legacy proposals with a named
+  // category, keep the category and pass its qualifiers to review as well.
+  if (text(brief.tone)) return text(brief.tone);
   const current = text(value);
-  const allowed = ["温暖治愈", "轻快明朗", "冷酷精密", "诗意哀伤"];
-  return allowed.find((tone) => current.includes(tone)) ?? "轻快明朗";
+  return /^(温暖治愈|轻快明朗|冷酷精密|诗意哀伤)(?:[、，,]|$)/u.exec(current)?.[1] ?? current;
+}
+
+function claimForTheme(proposal: unknown, brief: RecordValue, product: string, claims: string[]) {
+  const requested = list(brief.sellingPoints).map(text).filter(Boolean);
+  const eligible = requested.length ? claims.filter(claim => requested.includes(claim)) : claims;
+  // An unsupported statement containing a short supported clause is never
+  // allowed to inherit its attribution. Keep the selected clause whole.
+  return eligible.find(claim => text(proposal) === claim || text(proposal) === product + "｜官方自述：" + claim)
+    ?? eligible[0];
+}
+
+// Unapproved claims, dossiers and superseded directions must not be
+// reinserted into downstream prompts via the evidence attached to a task.
+function editEvidence(value: unknown): unknown {
+  if (value == null || typeof value === "boolean" || typeof value === "number") return value ?? null;
+  return { sha256: createHash("sha256").update(JSON.stringify(value)).digest("hex") };
 }
 
 function safeDescription(theme: string, intent: string, noPerson: boolean): string {
@@ -237,8 +256,7 @@ function officialClaims(metadata: RecordValue): string[] {
   const identity = isRecord(dossier.identity) ? dossier.identity : {};
   return list(identity.official_selling_points)
     .map((item) => isRecord(item) ? text(item.point) : "")
-    .filter(Boolean)
-    .slice(0, 4);
+    .filter(Boolean);
 }
 
 function normalizeDisplayPlaceholders(value: unknown, protectedText: string): boolean {
@@ -310,7 +328,12 @@ export function normalizeCreativeThemeContract(
   const marketingStyle = route === "marketing" ? marketingVisualStyle(metadata) : undefined;
   const changes: string[] = [];
 
-  for (const task of list(result.tasks).filter(isRecord)) {
+  const normalizedTasks = list(result.tasks).filter(isRecord);
+  for (const [index, task] of normalizedTasks.entries()) {
+    const start = changes.length;
+    const original = tasks[index]!;
+    let toneDetail = "";
+    let selectedClaim: string | undefined;
     // The theme summary and the discovery worksheet consume creative_style
     // before the script engine reads the explicit per-project override.
     const intensity = metadata.creativeIntensity;
@@ -346,8 +369,9 @@ export function normalizeCreativeThemeContract(
       const product = text(brief.product)
         || (isRecord(metadata.dataMining) ? text(metadata.dataMining.name) : "")
         || "本次商品";
-      const anchoredTheme = claims[0]
-        ? `${product}｜官方自述：${claims[0]}`
+      selectedClaim = claimForTheme(task.theme, brief, product, claims);
+      const anchoredTheme = selectedClaim
+        ? `${product}｜官方自述：${selectedClaim}`
         : `${product}｜本次来源可核实的商品信息`;
       if (task.theme !== anchoredTheme) {
         task.theme = anchoredTheme;
@@ -394,8 +418,9 @@ export function normalizeCreativeThemeContract(
     }
 
     if (route === "marketing") {
-      const tone = marketingTone(task.tone);
-      if (task.tone !== tone) {
+      const tone = marketingTone(task.tone, brief);
+      if (tone && task.tone !== tone) {
+        if (!text(brief.tone) && text(task.tone)) toneDetail = text(task.tone);
         task.tone = tone;
         changes.push("marketing-tone-normalized");
       }
@@ -440,23 +465,31 @@ export function normalizeCreativeThemeContract(
       "不得新增客户原文未提供的导演、影片或作品名",
       marketingStyle?.direction ? "简报视觉风格仅限定摄影手法，不授予素材使用、复刻或人物出镜权限，不证明商品事实" : "",
       narrative ? visualDirection : "不得把未经 G1 核验的用户痛点、操作命令、使用效果或收益承诺写成既有事实",
-      claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${claims.join("；")}` : "",
+      claims.length ? `本次 G1 核验官方主张（以“官方仓库/官方主张”归属）：${[...new Set([...claims.slice(0, 4), ...(selectedClaim ? [selectedClaim] : [])])].join("；")}` : "",
       route === "marketing" && text(brief.purpose) ? "传播目标（不得当作商品事实）" + JSON.stringify(brief.purpose) : "",
       ...(route === "marketing" ? (Array.isArray(brief.requirements) ? brief.requirements : [brief.requirements])
         .map(text).filter(Boolean).map(value => "简报要求（商品陈述仍以 G1 为限）" + JSON.stringify(value)) : []),
       route === "marketing" ? "客户 Brief 中的品类仅作检索归类，不是已核验来源原文" : "",
     ].filter(Boolean);
+    if (toneDetail) {
+      const detail = "原创情绪细节（待审核）" + JSON.stringify(toneDetail);
+      if (!text(task.special_notes).includes(detail)) task.special_notes = [text(task.special_notes), detail].filter(Boolean).join("\n");
+    }
     const notes = text(task.special_notes);
     const contractLine = `宿主创意合同：${contract.join("；")}。`;
     if (contract.length > 0 && !notes.includes(contractLine)) {
       task.special_notes = [notes, contractLine].filter(Boolean).join("\n");
       changes.push("theme-authority-contract-injected");
     }
-    task._workloomThemeContractNormalization = {
+    const edits = [...new Set([...Object.keys(original), ...Object.keys(task)])]
+      .filter(field => field !== "_workloomThemeContractNormalization" && JSON.stringify(original[field]) !== JSON.stringify(task[field]))
+      .map(field => ({ field, before: editEvidence(original[field]), after: editEvidence(task[field]) }));
+    if (edits.length || !isRecord(task._workloomThemeContractNormalization)) task._workloomThemeContractNormalization = {
       schemaVersion: "workloom.creative-theme-normalization/v1",
       noPerson,
       audienceSource: audience ? "customer" : proposedAudience ? "brief-proposal" : "not-specified",
-      changes: [...new Set(changes)],
+      changes: [...new Set(changes.slice(start))],
+      edits,
     };
   }
 

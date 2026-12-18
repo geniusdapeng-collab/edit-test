@@ -11,7 +11,7 @@ import { archiveWorkDir } from "./archive-host.js";
 import { scopedQuery, type AppPool, type Scope } from "./gen/db.js";
 import { mediaRoot } from "./gen/ingest.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
-import { listProductionShots, productionG8Status, verifyCompletedQualification } from "./production-authority.js";
+import { openProductionShotList, verifyCompletedQualification } from "./production-authority.js";
 import { renderSigningReadiness, signCinematography, signServiceSources } from "./render-signing.js";
 
 type Input = { app: AppPool; scope: Scope; projectId: string; runId: string; attempt: number; includeDelivery?: boolean; env?: NodeJS.ProcessEnv };
@@ -193,7 +193,7 @@ async function renderMetrics(input: Input, stageId: string, progress: { shotId: 
 
 async function projectFrames(input: Input) {
   const { app, scope, projectId, runId, attempt, env = process.env } = input;
-  const production = await listProductionShots(input);
+  const { production, status } = await openProductionShotList(input);
   const stageRunId = production.sourceStageRunId, promptsSha256 = production.promptsSha256;
   const outputSha256 = await current(input, stageRunId);
   const rows = await scopedQuery<Completed>(app, scope, linked, [scope.tenantId, scope.workspaceId, projectId, stageRunId]);
@@ -225,7 +225,7 @@ async function projectFrames(input: Input) {
     tasks.add(row.task_id);
     verifyCompletedQualification(row, env);
     if (row.provider === "happywan") {
-      const { ticket } = await productionG8Status({ ...input, shotId });
+      const { ticket } = await status(shotId);
       requireProof(row.approval && ticket?.status === "submitted" && ticket.jobId === row.job_id
         && ticket.requestHash === row.request_hash && ticket.durationSec === durationSec);
     }

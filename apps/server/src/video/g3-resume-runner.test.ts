@@ -149,11 +149,21 @@ async function portraitCase(f: Awaited<ReturnType<typeof approvedSourceFixture>>
     model: null, evidence: real.evidence, archiveReuse: real.proof };
   return { real, review, gate, pack, handoff, summaries, contract: compiled.contract, g4 };
 }
-async function fixture(actor?: "valid" | "foreign") {
+async function fixture(actor?: "valid" | "foreign", shotControlPlan?: Row) {
   const f = await approvedSourceFixture({ workDir: root, scope: binding, createdAt });
   const person = actor && await portraitCase(f, actor === "foreign");
   const summaries = person?.summaries ?? contracts;
   const initial = f.gateFiles[0]!;
+  if (shotControlPlan) {
+    const request = { ...f.request, metadata: { ...f.request.metadata, shotControlPlan } };
+    const envelope = JSON.parse(f.sourceInputBytes.toString("utf8"));
+    envelope.input.resumeSnapshot = createPreproductionResumeSnapshot({
+      scope: { ...scope, projectId: binding.projectId, runId: binding.runId }, projectCreatedAt: createdAt, request });
+    await f.store.writeJsonAtomic(stem + ".input.json", envelope);
+    f.sourceInputBytes = await readFile(join(f.store.root, stem + ".input.json"));
+    const original = JSON.parse(await readFile(initial.path, "utf8"));
+    initial.sha256 = (await save(initial.path, JSON.stringify({ ...original, requestedMetadata: request.metadata }))).sha256;
+  }
   const g1 = { path: initial.path, scope: "complete-text", sha256: initial.sha256 };
   const gate = async (key: string, dir: string, passed = true): Promise<Row> => {
     const file = key === "G1_DOSSIER" ? g1 : await save(join(dir, key + ".md"),
@@ -186,6 +196,11 @@ async function fixture(actor?: "valid" | "foreign") {
         eligible: passed, current: passed, promptContracts: summaries }));
       return { ...proof, via: "deterministic", evidence: [eligibility], promptContract: summaries,
         renderEligibility: { ...eligibility, eligible: passed } };
+    }
+    if (key === "G4_PRD" && shotControlPlan) {
+      const control = await save(join(dir, "G4_CONTROL.md"), JSON.stringify(shotControlPlan));
+      return { ...proof, ...dispatch(file.path), evidence: [file, control, g1],
+        ...(passed ? { controlPlanSha256: sha256Json(shotControlPlan) } : {}) };
     }
     return { ...proof, ...dispatch(file.path), evidence: key === "G1_DOSSIER" ? [file] : [file, g1] };
   };
@@ -283,8 +298,8 @@ async function success(f: Pick<Awaited<ReturnType<typeof fixture>>, "person" | "
     promptsSha256: a!.sha256, cliShotlistSha256: b!.sha256, marketingFactsRef, marketingFactsSha256: bundle.sha256 } };
 }
 
-async function initialFailure(target: string, local = false, actor?: "valid" | "foreign") {
-  const f = await fixture(actor), index = gatesInOrder.indexOf(target);
+async function initialFailure(target: string, local = false, actor?: "valid" | "foreign", plan?: Row) {
+  const f = await fixture(actor, plan), index = gatesInOrder.indexOf(target);
   // approvedSourceFixture is a G6 rejection. An interrupted production
   // fixture cannot retain that other scenario's completed prompt review.
   if (index < 4 || index === 4 && local) await rm(join(f.gateDir, "prompt-quality"), { recursive: true, force: true });
@@ -435,6 +450,41 @@ describe("report writer interrupted after the verified G6 and G7", () => {
       expect(await f.store.readBytes(stem + ".failed-" + second.failure.outputSha256 + ".output.json")).toEqual(original);
       await expect(stat(join(second.continuationDir, "G6_PROMPT.md"))).rejects.toMatchObject({ code: "ENOENT" });
       await second.lease.release();
+    });
+});
+
+describe("controlled G4 continuation", () => {
+  it.each(["current","missing","duplicate","prefix","foreign","digest","gate","wrong order","wrong filename"])(
+    "pins reviewed controls to the original request without reauthoring G4 (%s)", async mode => {
+      const plan = {version:1,shots:[{shotId:"S1",subject:"钟表",scene:"窗台",cast:false,duration:5,action:"秒针跳动",line:null}]};
+      const f = await initialFailure("G6_PROMPT", false, undefined, plan);
+      const g4 = f.gates[3]!, refs = g4.evidence as Row[], control = refs[1]!;
+      const g6 = f.gates[4]!, proof = (g6.promptQuality as Row).evidence as Row;
+      if (mode === "missing") refs.splice(1,1);
+      if (mode === "duplicate") refs.push(control);
+      if (mode === "prefix") Object.assign(control,await save(join(f.gateDir,"G4_CONTROL.md.extra"),JSON.stringify(plan)));
+      if (mode === "foreign") Object.assign(control,await save(String(control.path),JSON.stringify({...plan,shots:[]})));
+      if (mode === "digest") control.sha256 = sha("stale");
+      if (mode === "gate") g4.controlPlanSha256 = sha("other");
+      if (mode === "wrong order") {
+        proof.orderedShotIds = ["A"];
+        (proof.sha256 as Row).order = sha256Json(["A"]);
+      }
+      if (mode === "wrong filename") {
+        const contract = (proof.contracts as Row[])[0]!;
+        const changed = await save(join(f.gateDir,"prompt-quality","prompt-contract-S10.json"),JSON.stringify(contract.contract));
+        Object.assign(contract, changed);
+        Object.assign((g6.evidence as Row[])[0]!, changed);
+      }
+      await f.update();
+      if (mode === "current") {
+        const next = await open();
+        expect(next.resumeGate).toBe("G6_PROMPT");
+        expect(next.request.metadata.shotControlPlan).toEqual(plan);
+        expect(next.passedGates[3]?.controlPlanSha256).toBe(sha256Json(plan));
+        await next.lease.release();
+      } else await expect(open()).rejects.toThrow(/G3_RESUME_(CONTROL|EVIDENCE|CONTRACTS)/);
+      expect(append).not.toHaveBeenCalled();
     });
 });
 

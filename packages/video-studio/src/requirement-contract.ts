@@ -141,13 +141,34 @@ export function projectDeclaredFields(value: unknown, schemaValue: unknown): unk
     const itemSchema = schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)
       ? schema.items as RequirementRecord
       : {};
-    if (max > 0 && itemSchema.type === "string") {
+    if (max > 0 && itemSchema.type === "string"
+      && projected.every(item => typeof item === "string" && item.trim())) {
       const kept = projected.slice(0, max - 1);
-      const merged = projected.slice(max - 1).filter((item): item is string => typeof item === "string" && Boolean(item.trim())).join("；");
-      if (merged) kept.push(merged);
+      kept.push(projected.slice(max - 1).join("；"));
       return kept;
     }
-    return projected.slice(0, max);
+    // Only adjacent risks with the same impact and severity can share one
+    // description. Preserve order and never merge across a severity change.
+    if (max > 0 && itemSchema.type === "object" && projected.every(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const risk = item as RequirementRecord;
+      return Object.keys(risk).length === 3 && [risk.risk, risk.level, risk.impact]
+        .every(field => typeof field === "string" && field.trim());
+    })) {
+      const compact: RequirementRecord[] = [];
+      let excess = projected.length - max;
+      for (const item of projected as RequirementRecord[]) {
+        const previous = compact.at(-1);
+        if (excess && previous && item.impact === previous.impact && item.level === previous.level) {
+          previous.risk = String(previous.risk) + "；" + String(item.risk);
+          excess--;
+        } else compact.push({ ...item });
+      }
+      if (!excess) return compact;
+    }
+    // An excess technical risk cannot be dropped just to make a schema fit.
+    // Leave it visible to strict validation and the bounded correction policy.
+    return projected;
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const properties = schema.properties;

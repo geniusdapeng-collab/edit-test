@@ -257,6 +257,25 @@ function rejectedPrompts(value: unknown, dir: string, runId: string) {
   return { gate, quality, runId, verify };
 }
 
+function matchesContractPath(value: unknown, folder: string, id: string, proof: RequirementRecord): value is string {
+  const file = (name: string) => path.join(folder, "prompt-contract-" + name + ".json");
+  // Legacy files are accepted only on exact equality. The caller pins the
+  // original bytes, rejects duplicate paths, and checks the full id inside.
+  return value === file(id) || (proof.orderedShotIds === undefined && id.length > 120 && value === file(id.slice(0, 120)));
+}
+
+function checkOrderProof(refs: RequirementRecord[], proof: RequirementRecord, hashes: RequirementRecord) {
+  const ids = refs.map(ref => ref.shotId);
+  const supplied = proof.orderedShotIds;
+  const current = supplied !== undefined || hashes.order !== undefined;
+  if (current && (!Array.isArray(supplied) || supplied.length !== ids.length
+    || ids.some((id, i) => id !== supplied[i]) || sha256Json(ids) !== hashes.order)
+    || (current || hashes.contracts !== undefined)
+      && sha256Json(refs.map(({ shotId, sha256 }) => ({ shotId, sha256 }))) !== hashes.contracts) {
+    fail("G6 原件的镜头顺序或合同摘要不匹配");
+  }
+}
+
 /** A rejected package may contain valid repairs alongside shots that did not
  * compile. Only the three fields written back by the worker may change. This
  * restores a draft for another G6 decision, never an approval. */
@@ -283,13 +302,14 @@ function repairedPrompts(dir: string, rejection: ReturnType<typeof rejectedPromp
   if (decision.status !== "rejected" || decision.id !== gate.decisionId || decision.runId !== runId
     || decision.stageRunId !== runId + ":g6" || decision.gateId !== gate.gate) fail("G6 退修决定不属于本轮");
   const refs = proof.contracts.map(item => requirementRecord(item, "G6 退修逐镜合同"));
-  if (sha256Json(refs.map(({ shotId, sha256 }) => ({ shotId, sha256 }))) !== hashes.contracts) {
+  checkOrderProof(refs, proof, hashes);
+  if (!isHash(hashes.contracts)) {
     fail("G6 退修合同摘要不匹配");
   }
   const contracts = refs.map((ref, i) => {
     const before = source[i]!, after = reviewed[i]!, id = before.shotId ?? before.shot_id;
     if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) || id.includes("..")
-      || ref.shotId !== id || ref.path !== path.join(folder, "prompt-contract-" + id.slice(0, 120) + ".json")) {
+      || ref.shotId !== id || !matchesContractPath(ref.path, folder, id, proof)) {
       fail("G6 退修合同镜号、顺序或路径不匹配");
     }
     const contract = pin(ref.path, ref.sha256) as PromptContract;
@@ -651,13 +671,14 @@ function finalReview(previous: RequirementRecord, gates: RequirementRecord[], au
     || decision.stageRunId !== scope.runId + ":g6" || decision.gateId !== g6.gate) fail("G6 决定或终审镜头包不匹配");
   const prompts = reviewed.data.map(item => requirementRecord(item, "G6 已审核镜头"));
   const seen = new Set<string>();
-  const contracts = proof.contracts.map((item, i) => {
+  const refs = proof.contracts.map(item => requirementRecord(item, "已审核逐镜合同"));
+  checkOrderProof(refs, proof, hashes);
+  const contracts = refs.map((ref, i) => {
     const source = prompts[i]!, id = source.shotId ?? source.shot_id;
     const fields = requirementRecord(source.fields, "已审核字段");
-    const ref = requirementRecord(item, "已审核逐镜合同");
     if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) || id.includes("..")
       || seen.has(id) || (source.shot_id !== undefined && source.shot_id !== id) || ref.shotId !== id
-      || ref.path !== path.join(qualityDir, "prompt-contract-" + id.slice(0, 120) + ".json")
+      || !matchesContractPath(ref.path, qualityDir, id, proof)
       || source.degraded || source._degraded || source.status === "degraded"
       || typeof source.duration !== "number" || !Number.isSafeInteger(source.duration) || source.duration <= 0
       || typeof source.prompt !== "string" || !source.prompt.trim()) fail("G6 镜号、顺序、时长或内容无效");

@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { CinematicSkillError } from "./cinematic-skill-policy.js";
 import { nativeMarketingFusionReceiptSha256, nativeReasonFailure, type LLMReasonResult } from "./llm-adapter.js";
 
 type Row = Record<string, unknown>;
@@ -100,7 +101,15 @@ function shotFor(shot: Row, index: number, dependencies: Dependencies) {
   return { ...local, _workloomSkillPlan: plan };
 }
 
-function perShotKeys(scoped: Row, cards: Row[], scope: Scope | undefined, dependencies: Dependencies) {
+function policyDigest(scoped: Row, dependencies: Dependencies) {
+  return fingerprint({
+    policy: dependencies.policy, registryHash: dependencies.registryHash, productionProfile: scoped.productionProfile,
+    maxPromptLength: scoped.maxPromptLength, refinedMinLength: scoped.refinedMinLength,
+    semantic: row(scoped._semanticPass) ? scoped._semanticPass.enabled : undefined,
+  });
+}
+
+function perShotKeys(cards: Row[], scope: Scope | undefined, dependencies: Dependencies, policySha256: string) {
   // An unknown route is not a new legacy writer. Continue the ordinary
   // generation path without accepting or issuing any replayable evidence.
   if (!scope || !validHash(dependencies.model)) return;
@@ -114,11 +123,6 @@ function perShotKeys(scoped: Row, cards: Row[], scope: Scope | undefined, depend
     && row(authority.profile), "AUTHORITY");
   const context = camera.extractLightPlans(cards);
   const scopeSha256 = fingerprint(scope);
-  const policySha256 = fingerprint({
-    policy: dependencies.policy, registryHash: dependencies.registryHash, productionProfile: scoped.productionProfile,
-    maxPromptLength: scoped.maxPromptLength, refinedMinLength: scoped.refinedMinLength,
-    semantic: row(scoped._semanticPass) ? scoped._semanticPass.enabled : undefined,
-  });
   return cards.map((card, index) => {
     const id = shotId(card);
     return {
@@ -336,8 +340,10 @@ function validKey(key: Row, position: number) {
 
 /** Always read and validate even superseded or nonmatching candidates. The
  * service pins the original file digests, not just a locally editable sidecar. */
-function previous(input: Input, legacyKeys: Row[], keys: Row[] | undefined) {
+function previous(input: Input, legacyKeys: Row[], keys: Row[] | undefined, policySha256: string | undefined) {
   const sources = new Map<number, { ref: Ref; text: string; result: Row; current: boolean }>();
+  const scopeSha256 = input.scope && fingerprint(input.scope);
+  const policyConflicts = new Set<string>();
   const refs: Ref[] = [], seen = new Set([input.directory]);
   for (const group of [input, ...input.priorGroups ?? []]) {
     if (group === input && !group.priorFiles) continue;
@@ -368,6 +374,14 @@ function previous(input: Input, legacyKeys: Row[], keys: Row[] | undefined) {
         check(!Object.hasOwn(saved.result, "_workloomSkillPlan")
           && saved.bindingSha256 === fingerprint([saved.key, saved.resultSha256, saved.proof]), "BINDING");
       }
+      // A paid draft under another policy is not a missing shot. Check
+      // independently of model availability and slot order. v1 folds policy
+      // into the batch hash, so an exact batch is the only safe comparison.
+      if (scopeSha256 && (current
+        ? saved.key.scopeSha256 === scopeSha256 && saved.key.policySha256 !== policySha256
+        : saved.key.blueprintHash !== legacyKeys[0]!.blueprintHash)) {
+        policyConflicts.add(shotId(saved.key));
+      }
       // v1 has no per-shot scope or route. Retain only the old immediate,
       // exact-batch path. Never reinterpret its evidence as a v2 receipt.
       const expected = current ? keys?.[position - 1] : group === input && keys ? legacyKeys[position - 1] : undefined;
@@ -375,6 +389,13 @@ function previous(input: Input, legacyKeys: Row[], keys: Row[] | undefined) {
         sources.set(position, { ref, text, result: saved.result, current });
       }
     }
+  }
+  // Validate every historical record first, including superseded ones. An
+  // exact replacement in the verified chain needs no new paid request.
+  for (const source of sources.values()) policyConflicts.delete(shotId(source.result));
+  if (policyConflicts.size && sources.size < legacyKeys.length) {
+    throw new CinematicSkillError("MARKETING_FUSION_POLICY_CHANGED",
+      "同轮融合策略或旧批次摘要已变更，请保留原稿，先核对原回执和剩余预算，再安排重编。", "unverified");
   }
   return { sources, refs };
 }
@@ -454,9 +475,10 @@ export function bindMarketingFusionCheckpoint(scoped: Row, blueprintHash: string
       inputNames.add(basename(ref.path) + ".sha256");
     }
     check(!readdirSync(directory(root)).some(name => name.startsWith("fusion-") && !inputNames.has(name)), "EXISTS");
-    const keys: Row[] | undefined = dependencies ? perShotKeys(scoped, cards, input.scope, dependencies)
+    const policySha256 = dependencies && policyDigest(scoped, dependencies);
+    const keys: Row[] | undefined = dependencies && policySha256 ? perShotKeys(cards, input.scope, dependencies, policySha256)
       : input.scope ? undefined : legacyKeys;
-    const { sources, refs } = previous(input, legacyKeys, keys);
+    const { sources, refs } = previous(input, legacyKeys, keys, policySha256);
     // Native process can finish later shots after an earlier failure. Carry
     // authenticated drafts forward before the first new dispatch, so a second
     // interruption at that gap cannot erase progress after it.

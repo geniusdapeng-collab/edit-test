@@ -1,4 +1,12 @@
-# WorkLoom Edit · AI 视频制作系统
+# Edit Test · 逐镜精控试验版
+
+这是独立的公开复验仓库。可先用五项简卡描述镜头，再逐项指定运镜、焦点、人物、动作、声音和切点。普通镜保留 25 项，独立片头支持 30 项。保存草稿不会启动制作。
+
+**[复验指南](docs/edit-test.md) · [山羊咬叶示例](docs/examples/edit-control-plan.json) · [工作台](docs/edit-test-workbench.md) · [离线配对](docs/edit-test-compare.md) · [验片](docs/edit-test-downstream.md)**
+
+以下是继承的 WorkLoom Edit 功能和部署说明。请为试验版使用独立数据库、档案和配置。不要将历史部署或发布指令用于正式项目。
+
+## WorkLoom Edit · AI 视频制作系统
 
 **把一个视频想法、一批已有镜头、一段真人口播或一份解说稿做成可交付的成片。** Edit 面向内容创作者、品牌视频团队和制片人员，覆盖 AI 视频生成、已有素材剪辑、口播制作和后期交付。你可以从现有素材所在的阶段开工，在同一个项目里保留制作要求、素材来源、成片和返修记录。
 
@@ -211,7 +219,7 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 同名岗位由主包 `composition.presetOwners` 裁决：`ads-optimizer`、`publish-operator`、`review-analyst` 归 `geo-growth`，`company-ceo` 归 `hotel`。下方数量从 manifest 和岗位标识自动派生，避免手工维护另一套总数。当前三包均为 `candidate`；稳定包签名校验能力的存在不能变成“这些候选包已经完成生产验收”的结论。
 
 <!-- CAPABILITIES:BEGIN -->
-<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-17），请勿手改；重跑 pnpm capabilities 更新 -->
+<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-18），请勿手改；重跑 pnpm capabilities 更新 -->
 
 ## 代码与资产速览（自动生成）
 
@@ -266,8 +274,8 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 依赖安装前按[接入指南](docs/AGENT-CLIENTS.md)准备仓库所需的 GitHub UI 制品。
 
 ```bash
-git clone https://github.com/geniusdapeng-collab/WorkLoom-video-edit.git
-cd WorkLoom-video-edit
+git clone https://github.com/geniusdapeng-collab/edit-test.git
+cd edit-test
 pnpm install --frozen-lockfile
 test -f .env || cp .env.example .env
 docker compose up -d postgres

@@ -5,6 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./control-projection": "./src/control-projection.ts",
+    "./shot-controls": "./src/shot-controls.ts",
     "./testing/scene-archive": "./src/scene-archive.fixture.ts"
   },
   "scripts": {

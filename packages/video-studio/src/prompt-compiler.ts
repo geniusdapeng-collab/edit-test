@@ -69,6 +69,8 @@ export interface PromptCompileOptions {
   downstreamSpec?: Partial<Record<string, string>>;
   createdAt?: string;
   allowAuxiliaryFieldKeys?: string[];
+  /** Supplied by the authenticated worker. Never accepted from the native shot itself. */
+  requiredControls?: Readonly<Record<string,string>>;
 }
 
 export interface CompiledPromptShot {
@@ -341,13 +343,31 @@ export function compilePromptShot(
       add("HARD_FIELD_VALUE_MISSING", definition.key, "字段缺失、为空或包含占位符");
       continue;
     }
-    const text = readable(value);
+    let text = readable(value);
+    // Older wrappers expose a display string alongside structured controls.
+    // An unrecognized instruction must never disappear behind that string.
+    if (safeRecord(value) && typeof value.string === "string") {
+      for (const [part, detail] of Object.entries(value)) {
+        if (part === "string" || part.startsWith("_")) continue;
+        if (definition.key === "depth_of_field" && ["focusPull","focus","aperture","lens"].includes(part)
+          && typeof detail === "string" && detail.trim() && !/[【】\r\n]/u.test(detail)) {
+          if (!text.includes(detail.trim())) text += "；" + detail.trim();
+        } else if (options.requiredControls || definition.key === "depth_of_field") {
+          add("HARD_CONTROL_UNMAPPED", definition.key, "无法无损展开子项 " + part);
+        }
+      }
+    }
     if (!text) {
       add("HARD_FIELD_VALUE_UNREADABLE", definition.key, "字段无法形成可读文本");
       continue;
     }
     fieldValues.set(definition.key, value);
     fieldText.set(definition.key, text);
+  }
+  for (const [key, required] of Object.entries(options.requiredControls ?? {})) {
+    if (fieldValues.get(key) !== required || (key !== "portraits" && fieldText.get(key) !== required)) {
+      add("HARD_CONTROL_DRIFT", key, "精控要求被删改或没有进入本镜对应字段");
+    }
   }
   // Labels and draft text have no standing here. The selected action must
   // survive in its bound field through every compile, including a repair.

@@ -1,7 +1,7 @@
 /** Authenticated CLI adapter. Only the service can compile, qualify and submit a production request. */
 import { createHash } from "node:crypto";
 export interface ServiceShot { shotId: string; durationSec: number; prompt: string; fields: Record<string, unknown>; promptSha256: string }
-export interface ServiceShotList { projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string; shots: ServiceShot[] }
+export interface ServiceShotList { projectId: string; sourceStageRunId: string; sourceAttempt: number; promptsSha256: string; sourceRevision?: string; shots: ServiceShot[] }
 export interface QualifiedShot {
   qualificationId: string; qualificationToken: string; scriptId: string; scriptVersion: number; modelId: string;
   params: Record<string, unknown>; mode: "auto"; requestHash: string; payloadHash: string; promptSha256: string;
@@ -72,7 +72,8 @@ export class ProductionClient {
   async shots(projectId: string): Promise<ServiceShotList> {
     const value = await this.request<ServiceShotList>("video.production.shots", { projectId }, "GET");
     if (!obj(value) || value.projectId !== projectId || typeof value.sourceStageRunId !== "string" || !value.sourceStageRunId
-      || !Number.isInteger(value.sourceAttempt) || value.sourceAttempt <= 0 || !hash(value.promptsSha256) || !Array.isArray(value.shots) || !value.shots.length) {
+      || !Number.isInteger(value.sourceAttempt) || value.sourceAttempt <= 0 || !hash(value.promptsSha256)
+      || (value.sourceRevision !== undefined && !hash(value.sourceRevision)) || !Array.isArray(value.shots) || !value.shots.length) {
       throw new ProductionClientError("SOURCE_INVALID", "Service archive identity or shot registry is invalid");
     }
     const seen = new Set<string>();
@@ -196,9 +197,16 @@ export async function renderServiceProject(input: {
         Object.assign(row, { scriptId: q.scriptId, scriptVersion: q.scriptVersion, qualificationId: q.qualificationId, requestHash: q.requestHash, payloadHash: q.payloadHash });
         submission = { qualificationToken: q.qualificationToken };
       }
-      const current = await input.client.shots(input.projectId);
-      if (current.sourceStageRunId !== source.sourceStageRunId || current.sourceAttempt !== source.sourceAttempt || current.promptsSha256 !== source.promptsSha256
-        || stable(current.shots) !== stable(source.shots)) throw new ProductionClientError("SOURCE_CHANGED", "Service preproduction changed after the batch was quoted; no new generation was submitted");
+      // No fallback after a failed revision check. Older servers don't
+      // advertise sourceRevision and retain the complete byte comparison.
+      const current = source.sourceRevision === undefined ? await input.client.shots(input.projectId)
+        : await input.client.request<unknown>("video.production.sourceRevision", { projectId: input.projectId }, "GET");
+      if (!obj(current) || current.projectId !== source.projectId || current.sourceStageRunId !== source.sourceStageRunId
+        || current.sourceAttempt !== source.sourceAttempt || current.promptsSha256 !== source.promptsSha256
+        || (source.sourceRevision === undefined ? stable(current.shots) !== stable(source.shots)
+          : !hash(source.sourceRevision) || source.sourceRevision !== current.sourceRevision)) {
+        throw new ProductionClientError("SOURCE_CHANGED", "Service preproduction changed after the batch was quoted; no new generation was submitted");
+      }
       await persist(); submitting = true;
       const reply = await input.client.request<{ jobId: string; taskId: string; mock: boolean; durationSec: number }>(
         "video.render.submit",

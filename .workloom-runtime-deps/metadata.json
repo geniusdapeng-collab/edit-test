@@ -32,7 +32,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "951b48f9d70b1affa6f559399e0aed0c39d58551d18f5f55bba1277fe11213c3"
+      "sha256": "e4cbf661290e8f36ad71563026454ff23e8cf41e178163f951a33dd07829d885"
     },
     {
       "path": "packages/audit-engine/package.json",
@@ -68,7 +68,7 @@
     },
     {
       "path": "packages/video-studio/package.json",
-      "sha256": "04d675f0518aabf2b8983c17c9ea79e6e9a8ac545239261f94ab92bfd4200826"
+      "sha256": "97dd383a774e58b58949fe40b95bd8bd170396a6537ce0b217f097147bdcc994"
     },
     {
       "path": "pnpm-lock.yaml",

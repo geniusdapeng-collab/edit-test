@@ -2,6 +2,7 @@
 // timing, casting and performance notes. Never rewrite a card to remove them.
 const direction = /(?:旁白|画外音|画外声|配音|口播|独白|narrator|voice[ -]?over)\s*[：:（(，,]|[（(【][^（）()【】]*?(?:旁白|画外音|口播|英文配音|voice[ -]?over)|逐字(?:读出|发声|念出)|【台词】|\|LIP_SYNC:|\[\d+(?:\.\d+)?s-\d+(?:\.\d+)?s\]/iu;
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const controlPrefix = /^(?:仅画外旁白|同期对白)：「/u;
 
 function mismatch() {
   // Neither script nor prompt contents belong in job error logs.
@@ -36,6 +37,10 @@ function matchesDisplay(value, blocks) {
     });
   }
   if (typeof value !== "string" || !value.trim()) return false;
+  // The compact workbench emits exactly one quoted line. Do not strip arbitrary
+  // phrases from the surrounding text or accept a second utterance as direction.
+  const prefix = value.match(controlPrefix)?.[0];
+  if (prefix) return blocks.length === 1 && value === prefix + blocks[0].line + "」";
   if (value.includes("|")) {
     return value === blocks.map(row => [
       row.speaker || "角色", row.type || row.manner || "独白", row.emotion || "平静", row.line, "LIP_SYNC:YES",
@@ -58,13 +63,14 @@ export function filmCaptionText(shot, fallback) {
   if ((blocks === undefined || (Array.isArray(blocks) && !blocks.length))
     && (dialogueText === undefined || dialogueText === "")) {
     const text = typeof fallback === "function" ? fallback(shot) : fallback;
-    if (typeof text !== "string" || direction.test(text) || (typeof dialogue === "string" && direction.test(dialogue))) mismatch();
+    if (typeof text !== "string" || direction.test(text) || controlPrefix.test(text)
+      || (typeof dialogue === "string" && (direction.test(dialogue) || controlPrefix.test(dialogue)))) mismatch();
     return text;
   }
   if (!Array.isArray(blocks) || !blocks.length || shot.dialogueFree === true) mismatch();
   const lines = blocks.map(block => {
     if (typeof block?.line !== "string" || !block.line.trim() || /[\r\n【】|]/u.test(block.line)
-      || direction.test(block.line) || (block.text != null && block.text !== block.line)) mismatch();
+      || direction.test(block.line) || controlPrefix.test(block.line) || (block.text != null && block.text !== block.line)) mismatch();
     return block.line;
   });
   if (dialogueText !== lines.join(";") || !matchesDisplay(dialogue, blocks)

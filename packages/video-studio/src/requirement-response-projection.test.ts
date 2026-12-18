@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectDeclaredFields } from "./requirement-contract.js";
+import { projectDeclaredFields, validateRequirementSchema } from "./requirement-contract.js";
 
 describe("strict model response projection", () => {
   it("drops only undeclared top-level fields while preserving every declared value", () => {
@@ -42,13 +42,29 @@ describe("strict model response projection", () => {
         },
       },
     };
-    expect(projectDeclaredFields({
+    const projected = projectDeclaredFields({
       businessConstraints: ["A", "B", "C", "D"],
       technicalRisks: [{ risk: "R1" }, { risk: "R2" }, { risk: "R3" }],
       extra: true,
-    }, schema)).toEqual({
+    }, schema);
+    expect(projected).toEqual({
       businessConstraints: ["A", "B；C；D"],
-      technicalRisks: [{ risk: "R1" }, { risk: "R2" }],
+      technicalRisks: [{ risk: "R1" }, { risk: "R2" }, { risk: "R3" }],
     });
+    expect(() => validateRequirementSchema(projected, schema, "RiskAssessor response")).toThrow(/technicalRisks.*maxItems/u);
+    for (const value of [["A", "", "B"], ["A", { risk: "keep" }, "B"]]) {
+      expect(projectDeclaredFields(value, schema.properties.businessConstraints)).toEqual(value);
+    }
+    expect(projectDeclaredFields(["A"], { type: "array", maxItems: 0, items: { type: "string" } })).toEqual(["A"]);
+  });
+  it("keeps every risk when only equal-impact and equal-severity pairs can fit", () => {
+    const risks = ["R1", "R2", "R3"].map(risk => ({ risk, level: "high", impact: "delay" }));
+    const schema = { type: "array", maxItems: 2, items: { type: "object" } };
+    expect(projectDeclaredFields(risks, schema)).toEqual([{ ...risks[0], risk: "R1；R2" }, risks[2]]);
+    expect(risks[0]!.risk).toBe("R1");
+    for (const change of [{ level: "low" }, { impact: "overrun" }, { risk: "" }]) {
+      const mixed = [risks[0], { ...risks[1], ...change }, risks[2]];
+      expect(projectDeclaredFields(mixed, schema)).toEqual(mixed);
+    }
   });
 });

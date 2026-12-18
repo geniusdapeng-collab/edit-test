@@ -7,6 +7,7 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video-pipeline";
 import { isMarketingReportInterruption, ARCHIVE_SCHEMA_VERSION, ArchiveStore, classifyError, sha256Json, type StageContext, type StageRunner } from "@hyperreality/video-studio";
+import { contractFileNames, legacyPromptOrder } from "./g6-contract-order.js";
 import { acquireProjectLease, archiveEnabled, archiveWorkDir, type ProjectLease } from "./archive-host.js";
 import { verifiedResumeRequest, type PreproductionResumeRequest } from "./archive-resume.js";
 import { bindG3Result, bindMarketingG4, readG3ContinuationCandidate, commitG3ContinuedStage } from "./continue-stage-commit.js";
@@ -161,11 +162,12 @@ async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope
     && (gate.dispatchEvidence === undefined || row(gate.dispatchEvidence).receiptUnverified === false), "RECONCILE_REQUIRED");
   check(Array.isArray(gate.evidence) && gate.evidence.length, "EVIDENCE");
   const originals = new Map<string, Buffer>();
-  const g1 = join(gateDir, "G1_DOSSIER.md");
+  const g1 = join(gateDir, "G1_DOSSIER.md"), control = join(dir, "G4_CONTROL.md");
   for (const item of gate.evidence.map(row)) {
     const path = item.path;
     check(item.scope === "complete-text" && typeof path === "string" && !originals.has(path)
-      && (path === report || path === g1 || key === "G6_PROMPT" && dirname(path) === join(dir, "prompt-quality")
+      && (path === report || path === g1 || key === "G4_PRD" && path === control
+        || key === "G6_PROMPT" && dirname(path) === join(dir, "prompt-quality")
         || key === "G7_FINAL" && path === join(dir, "render-eligibility.json")), "EVIDENCE");
     const data = await read(path);
     check(digest(data) === item.sha256, "EVIDENCE");
@@ -197,13 +199,17 @@ async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope
       && nextActions.get(o.status) === o.nextAction && (!passed || o.nextAction === "continue")), "RECONCILE_REQUIRED");
     check(Array.isArray(proof.contracts) && proof.contracts.length === outcomes.length, "CONTRACTS");
     const entries = proof.contracts.map(row);
+    const order = legacyPromptOrder(gate);
+    check(order && equal(order, entries.map(entry => entry.shotId)), "CONTRACTS");
     check(new Set(entries.map(e => e.shotId)).size === entries.length
       && sha256Json(entries.map(({ shotId, sha256 }) => ({ shotId, sha256 }))) === hashes.contracts, "CONTRACTS");
     const summaries = entries.map((entry, i) => {
       const { shotId, fieldSchema, fieldCount, fieldsSha256, requestSha256, promptSha256, prompt } = row(entry.contract);
       check(typeof shotId === "string" && shotId.trim() && entry.shotId === shotId && outcomes[i]?.shotId === shotId
         && typeof entry.path === "string" && dirname(entry.path) === join(dir, "prompt-quality")
-        && basename(entry.path).startsWith("prompt-contract-") && equal(evidenceFile(entry.path, entry.sha256), entry.contract)
+        && (proof.orderedShotIds === undefined ? contractFileNames(shotId).includes(basename(entry.path))
+          : basename(entry.path) === contractFileNames(shotId)[0])
+        && equal(evidenceFile(entry.path, entry.sha256), entry.contract)
         && typeof prompt === "string" && digest(Buffer.from(prompt)) === promptSha256
         && hash(requestSha256) && hash(fieldsSha256), "CONTRACTS");
       return { shotId, fieldSchema, fieldCount, fieldsSha256, promptSha256, requestSha256 };
@@ -228,6 +234,17 @@ async function verifyGate(gate: Row, dir: string, binding: { identity: GateScope
   } else {
     verifyDispatch(gate);
     check(originals.has(report) && originals.has(g1) && digest(originals.get(report)!) === sha256, "PREDECESSOR");
+    if (key === "G4_PRD") {
+      // G1 carries the original customer request. Only a complete, same-directory
+      // supplement matching that request may travel with an accepted G4.
+      const requested = row(parse(originals.get(g1)!).requestedMetadata).shotControlPlan;
+      const supplement = originals.get(control);
+      if (requested === undefined) check(!supplement && gate.controlPlanSha256 === undefined, "CONTROL");
+      else {
+        check(supplement && equal(parse(supplement), requested), "CONTROL");
+        check(passed ? gate.controlPlanSha256 === sha256Json(requested) : gate.controlPlanSha256 === undefined, "CONTROL");
+      }
+    }
   }
 }
 

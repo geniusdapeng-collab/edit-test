@@ -21,9 +21,15 @@ function replaceRule(text: string, rule: string, replacement: string) {
   return parts.join("\n" + replacement + "\n");
 }
 
+export function unifyFusionLimits(footer: string): string {
+  return replaceRule(footer, lowerLimits, " 字符数采用上方【最低字符数要求】的较高下限。")
+    .replace("其余字段 ≥ 30 字符\n", "其余字段按实有内容填写，已定原句、规格和不适用声明不扩写。\n");
+}
+
 /** A serial fusion dispatch has exactly one authoritative ID. Preserve every
  * value and the original response content. Only adapt the JSON envelope. */
-export function singleShotRequest(prompt: unknown, schema: Row) {
+export function singleShotRequest(prompt: unknown, schema: Row, deriveAbsence = false,
+    decisions?: ReadonlyMap<string, Row>) {
   if (typeof prompt !== "string" || !Array.isArray(schema.shots) || schema.shots.length !== 1
     || !row(schema.shots[0]) || !row(schema.shots[0].fields) || typeof schema.shots[0].shotId !== "string"
     || !schema.shots[0].shotId.trim() || !isDeepStrictEqual(schema.required, ["shots"])
@@ -55,20 +61,61 @@ export function singleShotRequest(prompt: unknown, schema: Row) {
   }
   const template: Record<string, string> = { shotId, ...Object.fromEntries(keys.map(k => [k, ""])) };
   const header = prompt.slice(0, limits);
+  const fixed: Record<string, string> = {};
   if (header.includes('14. portraits: 固定为"无角色出场，不适用"')
     && header.includes('15. dialogue: 固定输出"无台词"。')) {
-    // Give the model concrete examples only for literal run instructions.
-    // None of these examples is copied into a response by the host.
-    Object.assign(template, { costume: "无角色出场，不适用", makeup: "无角色出场，不适用",
-      portraits: "无角色出场，不适用", dialogue: "无台词" });
+    const markers = { costume: "无角色出场，不适用", makeup: "无角色出场，不适用",
+      portraits: "无角色出场，不适用", dialogue: "无台词" };
+    if (!deriveAbsence) Object.assign(template, markers);
+    else {
+      Object.assign(fixed, markers);
+      for (const key of Object.keys(fixed)) delete template[key];
+    }
   }
-  let rules = replaceRule(prompt.slice(footer, b), lowerLimits, " 字符数采用上方【最低字符数要求】的较高下限。");
+  if (deriveAbsence && !Object.keys(fixed).length) throw new Error("FUSION_SINGLE_ABSENCE_UNVERIFIED");
+  // Only approved creative values are removed. The native model still sees
+  // the complete shot and supplies its own cross-check of cast, dialogue,
+  // assets and restrictions. None can be manufactured from the draft.
+  if (decisions) {
+    const resolved = decisions.get(shotId)?.fields;
+    if (!row(resolved)) throw new Error("FUSION_SINGLE_UNKNOWN_SHOT");
+    const retain = new Set(["character", "costume", "makeup", "portraits", "constraint", "dialogue",
+      "character_constraint", "consistency", "negative"]);
+    for (const key of keys) {
+      if (retain.has(key) || !Object.hasOwn(resolved, key)) continue;
+      const value = resolved[key];
+      if (typeof value !== "string" || !value.trim()) throw new Error("FUSION_SINGLE_EMPTY_DECISION");
+      fixed[key] = value;
+      delete template[key];
+    }
+  }
+  const dynamic = keys.filter(key => !Object.hasOwn(fixed, key));
+  let rules = unifyFusionLimits(prompt.slice(footer, b));
   rules = replaceRule(rules, labels, "2. 只用模板中的英文键名。中文字段标题只说明内容。");
   rules = replaceRule(rules, " 全部 25 个字段必须全部输出,禁止省略任何一个。", " 本次模板内各项均不得省略。");
-  const context = prompt.slice(0, a) + flat + prompt.slice(a + system.length, footer) + rules
+  let source = prompt.slice(a + system.length, footer);
+  if (decisions) {
+    // Replace only the pinned template region. Preserve the rest byte for byte,
+    // especially quotations and numbers that happen to resemble template rules.
+    const lineEnd = prompt.indexOf("\n", prompt.indexOf("\n", limits) + 1);
+    if (lineEnd <= limits || lineEnd >= footer || !prompt.slice(limits, lineEnd).includes("scene≥120")) {
+      throw new Error("FUSION_SINGLE_TEMPLATE_CHANGED");
+    }
+    source = prompt.slice(a + system.length, list) + "【本次待创作字段】\n"
+      + entries.filter(match => dynamic.includes(match[2]!)).map(match => {
+        const begin = list + match.index!;
+        return prompt.slice(begin, prompt.indexOf("\n", begin));
+      }).join("\n") + "\n按可见动作、镜内关系与声画要求表达，禁止凑字。" + prompt.slice(lineEnd, footer);
+    rules = rules.replace("【字段最低字符数 - 硬性要求,不达标会被打回重写】", "【本镜完整性要求】")
+      .replace("字符数采用上方【最低字符数要求】的较高下限。", "按实际内容核验，不按字数补写。")
+      .replace("【精炼要求 - 与字符数同等重要,违反同样打回】", "【精炼要求】");
+    rules += "\n本镜以下决定由程序还原，禁止重复输出、替换或缩写这些键及其内容。" + JSON.stringify(fixed);
+  }
+  const context = prompt.slice(0, a) + flat + source + rules
     + prompt.slice(b + end.length) + "\n本次唯一镜号为 " + JSON.stringify(shotId)
     + "。没有后镜也要写清落幅、环境音如何结束及与上镜的衔接。";
-  const text = context + "\n只返回 shotId 及本镜 25 个字段，共 26 个键。";
+  const text = context + (deriveAbsence ? "\n服装、妆造、定妆照和台词由本次无人、无台词合同给定。不要输出这些键。" : "")
+    + "\n只返回 shotId 及本镜 " + dynamic.length + " 个字段，共 " + (dynamic.length + 1) + " 个键。";
   function verify(result: unknown, allowed: readonly string[]) {
     if (nativeReasonFailure(result) === "json-syntax") throw new Error("FUSION_SINGLE_JSON_SYNTAX");
     if (nativeReasonBlankJson(result)) throw new Error("FUSION_SINGLE_BLANK_JSON");
@@ -84,17 +131,17 @@ export function singleShotRequest(prompt: unknown, schema: Row) {
     return { result, parsed, missing };
   }
   function assemble(primary: ReturnType<typeof verify>, completion?: ReturnType<typeof verify>) {
-    const values = { ...primary.parsed, ...completion?.parsed };
+    const values = { ...primary.parsed, ...completion?.parsed, ...fixed };
     if (keys.some(key => typeof values[key] !== "string" || !values[key].trim())) throw new Error("FUSION_SINGLE_INCOMPLETE");
     const fields = Object.fromEntries(keys.map(key => [key, values[key]]));
-    return { ...primary.result, content: primary.result.content,
+    return { ...primary.result, content: primary.result.content, ...(deriveAbsence || decisions ? { derivedFields: fixed } : {}),
       ...(completion ? { completion: completion.result } : {}), data: { shots: [{ shotId, fields }] } };
   }
   return {
     prompt: text, schema: template, shotId,
-    unpack(result: unknown) { return assemble(verify(result, keys)); },
+    unpack(result: unknown) { return assemble(verify(result, dynamic)); },
     async complete(result: unknown, fill: (text: string, shape: Row) => Promise<unknown>) {
-      const primary = verify(result, keys);
+      const primary = verify(result, dynamic);
       const { missing } = primary;
       if (!missing.length) return assemble(primary);
       if (missing.length > 3) throw new Error("FUSION_SINGLE_INCOMPLETE");
@@ -111,10 +158,10 @@ export function singleShotRequest(prompt: unknown, schema: Row) {
   };
 }
 
-/** Applied only to the current silent no-cast receiver, after the normal
+/** Applied only to the current silent no-cast or explicitly controlled receiver, after the normal
  * deadline bridge. A failure must not cause the vendor's truncated fallback
  * or the following shot to issue another billable request. */
-export function bindSingleShotFusion(scoped: Row) {
+export function bindSingleShotFusion(scoped: Row, deriveAbsence = false, decisions?: ReadonlyMap<string, Row>) {
   const getter = scoped._getLLMEngine;
   const process = scoped.process;
   if (typeof getter !== "function" || typeof process !== "function") throw new Error("FUSION_SINGLE_AGENT_INVALID");
@@ -126,6 +173,20 @@ export function bindSingleShotFusion(scoped: Row) {
       const bound = row(schema) && Object.hasOwn(schema, "shots")
         ? { ...(row(options) ? options : {}), critical: false, maxRetries: 1 } : options;
       return Reflect.apply(call, scoped, [prompt, schema, fallback, bound]);
+    };
+  }
+  const verified = new Map<string, Record<string, unknown>>();
+  if (decisions) {
+    if (typeof scoped._ensureFieldCompleteness !== "function") throw new Error("FUSION_SINGLE_AGENT_INVALID");
+    // The strict parser above already verified every key and completed at
+    // most three missing values. The old minimum-length fill would ask the
+    // model for the locked text a second time. Require the very same 25 values.
+    scoped._ensureFieldCompleteness = async (shot: Row, fields: unknown) => {
+      const id = String(shot.shotId);
+      const checked = verified.get(id);
+      if (!checked || !isDeepStrictEqual(checked, fields)) throw new Error("FUSION_SINGLE_REASSEMBLY_MISMATCH");
+      verified.delete(id);
+      return { fields, usedRuleFallback: false };
     };
   }
   const sent = new Set<string>();
@@ -140,12 +201,14 @@ export function bindSingleShotFusion(scoped: Row) {
       if (failure) return rejected();
       if (!row(schema) || !Object.hasOwn(schema, "shots")) return Reflect.apply(send, engine, [prompt, schema, options]);
       try {
-        const request = singleShotRequest(prompt, schema);
+        const request = singleShotRequest(prompt, schema, deriveAbsence, decisions);
         if (sent.has(request.shotId)) throw new Error("FUSION_SINGLE_DUPLICATE");
         sent.add(request.shotId);
         const result = await Reflect.apply(send, engine, [request.prompt, request.schema, options]);
-        return await request.complete(result, async (text, shape) =>
+        const full = await request.complete(result, async (text, shape) =>
           Reflect.apply(send, engine, [text, shape, { ...(row(options) ? options : {}), maxRetries: 1 }]));
+        if (decisions) verified.set(request.shotId, structuredClone(full.data.shots[0]!.fields));
+        return full;
       } catch (error) {
         const code = error instanceof Error && /^FUSION_SINGLE_[A-Z_]+$/u.test(error.message)
           ? error.message : "FUSION_SINGLE_UNAVAILABLE";
@@ -159,5 +222,89 @@ export function bindSingleShotFusion(scoped: Row) {
     const result = await Reflect.apply(process, scoped, args);
     if (failure) throw failure;
     return result;
+  };
+}
+
+const minimum = {
+  scene: 120, lighting: 150, composition: 100, action: 120, camera_movement: 100,
+  timeline: 200, director_instruction: 80, color_palette: 80, depth_of_field: 80, audio: 100,
+};
+
+/** A rejected native shot invalidates the batch even if native catch handlers
+ * later recover it. Stop before repeat dispatch or writing a rejected draft.
+ * Inside one primary request the existing authority still owns any proven,
+ * bounded syntax correction and its receipts. */
+export function bindFusionStop(scoped: Row, flatEnvelope: boolean): void {
+  const batch = scoped._buildBatchPrompt, ensure = scoped._ensureFieldCompleteness;
+  const process = scoped.process, fuse = scoped._fuseSingleShot, call = scoped._callLLM;
+  if (typeof batch !== "function" || typeof ensure !== "function" || typeof process !== "function"
+    || typeof fuse !== "function" || typeof call !== "function") return;
+  if (!flatEnvelope) scoped._buildBatchPrompt = (...args: unknown[]) => {
+    const text = Reflect.apply(batch, scoped, args);
+    const at = typeof text === "string" ? text.lastIndexOf("\n【字段最低字符数 - 硬性要求") : -1;
+    if (at < 0) throw new Error("FUSION_SINGLE_TEMPLATE_CHANGED");
+    return text.slice(0, at) + unifyFusionLimits(text.slice(at));
+  };
+  let stopped: Error | undefined;
+  function stop(error: unknown): never {
+    stopped ??= error instanceof Error ? error : new Error("FUSION_DISPATCH_UNVERIFIED");
+    throw stopped;
+  }
+  const check = () => { if (stopped) throw stopped; };
+  scoped._callLLM = async (prompt: unknown, schema: unknown, fallback: unknown, options: unknown) => {
+    check();
+    const targeted = row(schema) && typeof schema.shotId === "string" && row(schema.fields);
+    const reply = await Reflect.apply(call, scoped, [prompt, schema, fallback,
+      targeted ? { ...(row(options) ? options : {}), maxRetries: 1 } : options]);
+    if (targeted) {
+      const fields = reply?.result?.fields;
+      if (reply?.degraded || reply?.result?.shotId !== schema.shotId || !row(fields)
+        || !isDeepStrictEqual(Object.keys(fields).sort(), Object.keys(schema.fields as Row).sort())) {
+        return stop(new Error("FUSION_FILL_SCOPE_INVALID"));
+      }
+    }
+    return reply;
+  };
+  // This method is reached only after the vendor has marked the result
+  // irreversibly degraded. No additional grouped or default fill is useful.
+  scoped._batchMinimalLLMDegradation = () => stop(new Error("FUSION_FILL_INCOMPLETE"));
+  scoped._ensureFieldCompleteness = async (...args: unknown[]) => {
+    check();
+    const result = await Reflect.apply(ensure, scoped, args);
+    check();
+    if (result?.usedRuleFallback || !row(result?.fields)) return stop(new Error("FUSION_FILL_INCOMPLETE"));
+    const fields = result.fields;
+    const insufficient = Object.entries(minimum).filter(([key, limit]) =>
+      result.missingFields?.includes(key) && (typeof fields[key] !== "string" || fields[key].trim().length < limit));
+    if (insufficient.length) return stop(new Error("FUSION_FILL_TOO_SHORT: " + insufficient.map(([key]) => key).join(",")));
+    return result;
+  };
+  scoped._fuseSingleShotWithDeadline = async (shot: Row, ratio: unknown, cast: unknown, blueprint: unknown,
+      deadline: number, track?: () => void) => {
+    check();
+    try {
+      const budget = deadline - Date.now();
+      if (!Number.isFinite(budget) || budget < 30_000) return stop(new Error("FUSION_SHOT_BUDGET_EXHAUSTED"));
+      track?.();
+      const result = await Reflect.apply(fuse, scoped, [shot, ratio, cast, blueprint, budget]);
+      check();
+      if (!result || result.degraded || result.error || result.degradeReason || result.shotId !== shot.shotId) {
+        return stop(new Error("FUSION_SHOT_UNVERIFIED"));
+      }
+      return result;
+    } catch (error) { return stop(error); }
+  };
+  for (const key of ["_fillMissingFieldsWithRetry", "_extractFieldsFromShot", "_fastFallback",
+    "_saveSubCheckpoint", "_clearSubCheckpoint"]) {
+    const original = scoped[key];
+    if (typeof original === "function") scoped[key] = (...args: unknown[]) => {
+      check();
+      return Reflect.apply(original, scoped, args);
+    };
+  }
+  scoped.process = async (...args: unknown[]) => {
+    const output = await Reflect.apply(process, scoped, args);
+    check();
+    return output;
   };
 }

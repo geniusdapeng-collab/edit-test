@@ -4,7 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { getAppPool } from "@workloom/db";
 import { memberAccessGrants } from "../service/access-authority.js";
 import { protectedProcedure, router, scopeOf, writeProcedure } from "../trpc/context.js";
-import { listProductionShots, productionG8Status, qualifyProductionShot } from "./production-authority.js";
+import { listProductionShots, productionSourceRevision, productionG8Status, qualifyProductionShot } from "./production-authority.js";
 import { serviceFilmSources } from "./service-film.js";
 import { SubmissionError } from "./gen/submission-ledger.js";
 
@@ -48,6 +48,8 @@ export const productionRouter = router({
     })),
   g8Status: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200), shotId: z.string().min(1).max(200) }).strict())
     .query(({ ctx, input }) => qualify(() => productionG8Status({ app: getAppPool(), scope: scopeOf(ctx.identity), ...input }))),
+  sourceRevision: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200) }).strict())
+    .query(({ ctx, input }) => qualify(() => productionSourceRevision({ app: getAppPool(), scope: scopeOf(ctx.identity), ...input }))),
   shots: protectedProcedure.input(z.object({ projectId: z.string().min(1).max(200) }).strict()).query(async ({ ctx, input }) => {
     try { return await listProductionShots({ app: getAppPool(), scope: scopeOf(ctx.identity), projectId: input.projectId }); }
     catch (error) {

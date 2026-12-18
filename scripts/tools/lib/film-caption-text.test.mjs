@@ -11,6 +11,21 @@ function shot(dialogue, text = line) {
 }
 const never = () => assert.fail("Structured cards must not consult the display fallback");
 
+test("controlled speech keeps only the exact line and rejects additional claims", () => {
+  for (const text of ["第二片叶子出来了。", "Just one line."]) {
+    for (const prefix of ["同期对白：「", "仅画外旁白：「"]) {
+      const card = shot([{ text }], text);
+      const display = prefix + text + "」";
+      card.fields.dialogue = display;
+      assert.equal(filmCaptionText(card, never), text);
+      for (const extra of [display + "另有一句。", display + " 2", prefix + "不同原文」", display + display]) {
+        assert.throws(() => filmCaptionText({ ...card, fields: { dialogue: extra } }, never), /SOURCE_MISMATCH/u);
+      }
+      assert.throws(() => filmCaptionText({ dialogue: display }, display), /SOURCE_MISMATCH/u);
+    }
+  }
+});
+
 test("narration retains only the matching original speech, leaving the card unchanged", () => {
   for (const dialogue of [
     "画外旁白（普通合成英语音色，0.4–2.6秒逐字发声）," + line + " 角色不开口，2.6秒后至镜尾留白。",

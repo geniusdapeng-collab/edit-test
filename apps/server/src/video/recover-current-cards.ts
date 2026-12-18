@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
-import { compilePromptShot, promptContractManifestHash, sha256Json, type PromptCompileShot } from "@hyperreality/video-studio";
+import { compilePromptShot, promptContractManifestHash, type PromptCompileShot } from "@hyperreality/video-studio";
 import { sceneBindings, sceneManifest } from "./scene-binding.js";
 import { recoverContractFields } from "./approved-source-fields.js";
 import { readCurrentPortraitArchiveCopies, verifyRealPortraitPromptShots } from "./portrait-reuse-acceptance.js";
 import { readG6Checkpoint, type G6CheckpointScope } from "./g6-checkpoint.js";
+import { contractFileNames, legacyPromptOrder } from "./g6-contract-order.js";
 import { promptContractSummary, resolvePromptAssets, SEMANTIC_QUALITY_POLICY_VERSION } from "./prompt-quality-gate.js";
 
 type Row = Record<string, unknown>;
@@ -109,7 +110,7 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
   if (proof.repairPlanPath || hashes.repairPlan) artifact("prompt-semantic-repair-plan.json", proof.repairPlanPath, hashes.repairPlan);
   if (proof.repairAttemptPath || hashes.repairAttempt) artifact("prompt-semantic-repair-attempt.json", proof.repairAttemptPath, hashes.repairAttempt);
   const entries = rows(proof.contracts);
-  check(sha256Json(entries.map(({ shotId, sha256 }) => ({ shotId, sha256 }))) === hashes.contracts, "CONTRACT_SET");
+  check(same(legacyPromptOrder(g6), entries.map(e => e.shotId)), "CONTRACT_SET");
   check(same(entries.map(e => e.shotId), outcomes.map(o => o.shotId)), "OUTCOMES");
   const confirmations = row(output.vendorConfirmations);
   const report = row(confirmations.prompts).report;
@@ -144,8 +145,10 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
       && same(draft.portraits, visible ? references : "NONE") && same(row(draft.fields).portraits, draft.portraits)
       && (visible ? draft.noPeople !== true : !draft.portraitBindings && (draft.characterRef == null || draft.characterRef === "NONE")),
     "PLACEMENT");
-    const fileId = shotId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
-    const file = artifact("prompt-contract-" + fileId + ".json", entry.path, entry.sha256);
+    const [name, legacy] = contractFileNames(shotId);
+    const fileName = !proof.orderedShotIds && legacy && entry.path === join(qualityDir, legacy) ? legacy : name;
+    check(fileName, "CONTRACT_PATH");
+    const file = artifact(fileName, entry.path, entry.sha256);
     check(typeof entry.sha256 === "string", "CONTRACT_HASH");
     const recovered = recoverContractFields({ contractBytes: file.bytes, expectedSha256: entry.sha256,
       verifiedScene: scenesByShot?.get(shotId), archivedFields: row(draft.fields), sceneMetadata: { sceneId: scene.sceneId, sceneType: draft.sceneType, noPeople: !visible } });

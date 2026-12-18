@@ -1,0 +1,100 @@
+/* Sized against the workspace after navigation/assistant rails, not the full screen. */
+.sc-work {
+  container: controls / inline-size;
+  max-width: 1320px;
+  margin-inline: auto;
+  padding: clamp(10px, 2.3vw, 30px);
+  color: var(--wl-color-text);
+  font: 14px/1.55 var(--wl-font-sans);
+  overflow-wrap: anywhere;
+  --rule: 1px solid var(--wl-color-border);
+  --raised: var(--wl-color-surface-raised);
+  --muted: var(--wl-color-text-muted);
+}
+.sc-work :where(header, .sc-line, .sc-pills, .sc-check) {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sc-work header {gap:16px;margin-bottom:20px}
+.sc-work h2 {font-size:21px;font-weight:680;letter-spacing:.02em}
+.sc-work h3 {font-size:15px;font-weight:660}
+.sc-work p {color:var(--muted);font-size:13px}
+.sc-work .sc-grow {flex:1;min-width:100px}
+.sc-work .sc-line {justify-content:space-between;margin-block:10px}
+.sc-work :where(button,input,textarea,select) {
+  border:var(--rule);border-radius:8px;background:var(--wl-color-bg);
+  color:inherit;max-width:100%;min-width:0;padding:8px 11px;
+  transition:background-color .15s,border-color .15s;
+}
+.sc-work :where(input,textarea,select):not([type=checkbox]) {width:100%;display:block;margin-top:6px;font-size:14px}
+.sc-work textarea {resize:vertical}
+.sc-work input[type=checkbox] {accent-color:var(--wl-color-info);height:16px;width:16px}
+.sc-work :is(input,textarea)::placeholder {color:var(--muted);opacity:.8}
+.sc-work :is(button,summary) {cursor:pointer;font-weight:540;font-size:13px}
+.sc-work :is(button,summary):hover {background-color:var(--raised)}
+.sc-work button:hover {border-color:var(--wl-color-focus)}
+.sc-work button:active {transform:translateY(1px)}
+.sc-work :disabled {opacity:.55;cursor:not-allowed;transform:none}
+.sc-work button.sc-primary {color:var(--wl-brand-on-primary);background:var(--wl-brand-primary);font-weight:660}
+.sc-work button.sc-primary:hover {filter:brightness(1.1)}
+.sc-work button[aria-pressed=true] {background:color-mix(in srgb,var(--wl-color-info) 10%,var(--wl-color-bg));color:var(--wl-color-info);border-color:var(--wl-color-info)}
+.sc-work .sc-layout {display:grid;grid-template-columns:minmax(0, 215px) minmax(0, 1fr) minmax(0, 250px);gap:16px;align-items:start}
+.sc-work .sc-layout>:where(nav,main,aside) {display:block;min-width:0;padding:18px;background:var(--wl-color-surface);border:var(--rule);border-radius:16px}
+.sc-work .sc-layout nav {padding:12px}
+.sc-work nav>.sc-line:first-child,.sc-work main>.sc-line:first-child {margin-top:0}
+.sc-work nav>button {width:100%;border-style:dashed}
+.sc-work nav>.sc-line button {flex:1;padding-inline:5px}
+.sc-work .sc-shots {display:grid;gap:8px;max-height:50vh;overflow:auto;padding:4px;margin:0 -4px 8px}
+.sc-work .sc-shots button {text-align:left;display:grid;gap:3px}
+.sc-work .sc-shots span {font-size:12px;color:var(--muted)}
+.sc-work .sc-shots b {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px}
+.sc-work .sc-pills {margin-block:16px}
+.sc-work .sc-pills button {flex:auto}
+.sc-work fieldset {min-inline-size:0;border:0;padding:0;margin:0}
+.sc-work section {border-top:var(--rule);padding-top:10px}
+.sc-work video {width:100%;max-height:50vh;margin-top:8px;background:#000;border-radius:8px}
+.sc-work .sc-form {display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:14px}
+.sc-work .sc-span {grid-column:1/-1}
+.sc-work label {font-size:13px;min-width:0;font-weight:540}
+.sc-work .sc-check {display:flex;min-height:32px}
+.sc-work .sc-search {width:146px}
+.sc-work .sc-search input {margin-top:0;font-size:13px}
+.sc-work :where(.sc-box,.sc-event) {border-top:var(--rule);padding-top:14px;margin-top:16px}
+.sc-work :where(.sc-field,.sc-evidence li) {border-bottom:var(--rule);padding-block:12px}
+.sc-work .sc-field summary,.sc-work .sc-evidence li {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sc-work .sc-field summary:after {content:"＋";color:var(--muted)}
+.sc-work .sc-field[open] summary:after {content:"−"}
+.sc-work .sc-source,.sc-work .sc-evidence b {margin-left:auto;color:var(--wl-color-info);font-size:12px}
+.sc-work .sc-n {color:var(--muted);font:12px var(--wl-font-mono)}
+.sc-work .sc-body {display:grid;gap:8px;padding:12px 0 0}
+.sc-work .sc-body b {color:var(--wl-color-text)}
+.sc-work .sc-issues {color:var(--wl-color-warning);margin-top:12px;font-size:13px}
+.sc-work .sc-issues ul {max-height:265px;overflow:auto}
+.sc-work .sc-issues li {padding:8px 0}
+.sc-work :where(aside,.sc-field) p {margin-block:5px}
+.sc-work .sc-box>button {margin:8px 5px 8px 0}
+.sc-work .sc-box>label:not(.sc-check) {display:block}
+.sc-work .sc-box pre {white-space:pre-wrap;max-height:300px;overflow:auto}
+.sc-work :is(.sc-notice,.sc-error,.sc-empty,.sc-ok) {padding:12px;border-radius:8px;background:var(--raised);margin-block:10px}
+.sc-work .sc-notice {color:var(--wl-color-info)}
+.sc-work .sc-error {color:var(--wl-color-danger)}
+.sc-work .sc-ok {color:var(--wl-color-success)}
+@container controls (max-width: 925px) {
+  .sc-work .sc-layout {grid-template-columns: minmax(0,1fr) minmax(0,235px)}
+  .sc-work .sc-layout nav {grid-column:1/-1;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .sc-work .sc-shots {display:flex;order:5;width:100%;margin:0;overflow-x:auto}
+  .sc-work .sc-shots button {flex:0 0 155px}
+  .sc-work nav>button {width:auto}
+  .sc-work nav>.sc-line {margin:0;gap:5px}
+  .sc-work nav>.sc-line button {padding-inline:9px}
+}
+@container controls (max-width: 660px) {
+  .sc-work .sc-layout {grid-template-columns:minmax(0,1fr);gap:10px}
+  .sc-work .sc-layout>:is(nav,main,aside) {padding:12px}
+  .sc-work header {gap:8px;margin-bottom:12px}
+  .sc-work .sc-grow {order:-1;width:100%;flex-basis:100%}
+  .sc-work .sc-pills {gap:5px;margin-block:12px}
+  .sc-work button {min-height:40px}
+}
+@container controls (max-width: 445px) {
+  .sc-work .sc-form {grid-template-columns:minmax(0,1fr)}
+  .sc-work .sc-pills button {padding-inline:6px}
+  .sc-work .sc-shots b {-webkit-line-clamp:1}
+}

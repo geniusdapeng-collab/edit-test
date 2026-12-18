@@ -492,6 +492,81 @@ function film(input: Config, shots = cards, deps = route(), create: Generate = g
 }
 
 describe("scoped per-shot marketing fusion v2", () => {
+  it.each(["v1", "v2", "older v1", "older v2", "unknown route", "reordered", "one matching slot"])(
+    "stops before the first gap when a same-attempt paid draft predates design policy (%s)", async scenario => {
+      const v1 = scenario.includes("v1");
+      const first = v1 ? config() : current();
+      const deps = route(), policy = { version: "workloom.phase3-fusion/v2" };
+      const original = cinematicSkillHash({ policy: policy.version, blueprint: deps.blueprint, registryHash: deps.registryHash, shots: cards });
+      const old = batch(first, async shot => shot.shotId === "SC02" ? generate(shot) : draft(shot),
+        cards, original, v1 ? undefined : { ...deps, policy });
+      await old.run();
+      const saved = refs(first.directory);
+      expect(saved.map(ref => basename(ref.path))).toEqual(["fusion-2.json"]);
+      const design = "workloom.design-continuity/v1";
+      const updated = scenario === "reordered" ? [card(2), card(3), card(1)] : cards;
+      const nextHash = cinematicSkillHash({ policy: policy.version, design, blueprint: deps.blueprint, registryHash: deps.registryHash, shots: updated });
+      const changed = { ...deps, policy: { ...policy, design } };
+      if (scenario === "unknown route") changed.model = undefined;
+      const intermediate = current();
+      if (scenario === "one matching slot") {
+        await batch(intermediate, async shot => shot.shotId === "SC01" ? generate(shot) : draft(shot),
+          cards, nextHash, changed).run();
+      }
+      const next = scenario.startsWith("older") || scenario === "one matching slot"
+        ? current(intermediate.directory, first.directory) : current(first.directory);
+      const replay = batch(next, generate, updated, nextHash, changed);
+      await expect(replay.run()).rejects.toMatchObject({
+        name: "CinematicSkillError", code: "MARKETING_FUSION_POLICY_CHANGED", status: "unverified",
+        message: expect.stringMatching(/回执.*预算.*重编/u),
+      });
+      expect(replay.calls).not.toHaveBeenCalled();
+      expect(refs(next.directory)).toEqual([]);
+      expect(refs(first.directory)).toEqual(saved);
+    });
+
+  it("replays verified replacements even when a superseded draft has an older policy", async () => {
+    const old = current(), newer = current(), deps = route();
+    await film(old).run();
+    deps.policy = { phase: "fusion-test", g1: sha("dossier"), design: "workloom.design-continuity/v1" };
+    await film(newer, cards, deps, async shot => ({ ...await generate(shot), prompt: "新版" })).run();
+    const next = current(newer.directory, old.directory), replay = film(next, cards, deps);
+    expect(await replay.run()).toMatchObject(cards.map(() => ({ prompt: "新版" })));
+    expect(replay.calls).not.toHaveBeenCalled();
+    expect(refs(next.directory).map(ref => ref.sha256)).toEqual(refs(newer.directory).map(ref => ref.sha256));
+  });
+
+  it("preserves integrity failures ahead of drift diagnostics and never enters the native retry loop", async () => {
+    const prior = current(), older = current();
+    await film(prior).run();
+    await film(older).run();
+    const scoped = Object.create(new PromptFusionAgent({ llmTimeout: 45_000 }));
+    const loop = vi.fn(scoped.process), model = vi.fn(async () => { throw new Error("unexpected dispatch"); });
+    scoped.process = loop;
+    scoped._callLLM = model;
+    const next = current(prior.directory, older.directory);
+    next.priorGroups![0]!.priorFiles[0]!.sha256 = sha("tampered");
+    const invoke = (input: Config) => withMarketingFusionCheckpoint(input, async () => {
+      const receiver = Object.create(scoped);
+      bindMarketingFusionCheckpoint(receiver, plan, cards, { ...route(), policy: { design: "revised" } });
+      return receiver.process(cards, {}, { blueprintHash: plan });
+    });
+    await expect(invoke(next)).rejects.toThrow("MARKETING_FUSION_DIGEST");
+    await expect(invoke(current(prior.directory))).rejects.toThrow("MARKETING_FUSION_POLICY_CHANGED");
+    expect(loop).not.toHaveBeenCalled();
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("does not import a foreign attempt or treat its policy as a conflict in the current attempt", async () => {
+    const first = current();
+    await film(first).run();
+    const next = current(first.directory);
+    next.scope!.attempt++;
+    const replay = film(next, cards, { ...route(), policy: { design: "revised" } });
+    await replay.run();
+    expect(replay.calls).toHaveBeenCalledTimes(cards.length);
+  });
+
   it.each(["duration", "skills", "dialogue", "composition", "movement", "transition", "shadowed movement"])(
     "only invalidates the changed card and consumers of its effective neighbor text (%s)", async change => {
       const original = [1, 2, 3, 4, 5].map(n => ({
@@ -568,6 +643,12 @@ describe("scoped per-shot marketing fusion v2", () => {
     else if (field === "no scope") delete next.scope;
     else next.scope![field] = "different";
     const replay = film(next, cards, deps);
+    if (field === "policy" || field === "registry") {
+      await expect(replay.run()).rejects.toThrow("MARKETING_FUSION_POLICY_CHANGED");
+      expect(replay.calls).not.toHaveBeenCalled();
+      expect(refs(next.directory)).toEqual([]);
+      return;
+    }
     await replay.run();
     expect(replay.calls).toHaveBeenCalledTimes(3);
     expect(refs(next.directory)).toHaveLength(field === "unknown model" || field === "no scope" ? 0 : 3);
