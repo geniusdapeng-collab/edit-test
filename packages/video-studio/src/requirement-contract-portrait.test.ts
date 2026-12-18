@@ -383,7 +383,7 @@ describe("portrait discovery JSON contracts", () => {
     const template = (text: string) => {
       const at = text.lastIndexOf("【本次数据实例格式】\n");
       expect(at).toBeGreaterThan(text.lastIndexOf(f.input._originalStoryText));
-      return JSON.parse(text.slice(at).split("\n")[1]!);
+      return JSON.parse(text.slice(at + "【本次数据实例格式】\n".length).split("\n仅参照键名")[0]!);
     };
     expect(profile).not.toMatch(/18-24\|25-30|male\|female/);
     expect(template(profile).primaryAudience).toMatchObject({ gender: "all", interestTags: [expect.any(String), expect.any(String)] });
@@ -617,7 +617,7 @@ describe("G3 portrait native Chat JSON", () => {
 });
 
 describe("portrait risk assessment using pinned Responses", () => {
-  it.each(["truncated", "duplicate", "missing"])("requests constraints first, then rejects a second incomplete %s report", async kind => {
+  it.each(["truncated", "duplicate", "missing"])("preserves all three mandatory arrays and rejects a second incomplete %s report", async kind => {
     vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
     const f = fixture();
     const missing = JSON.stringify({ technicalRisks: risk.technicalRisks, mitigationSuggestions: risk.mitigationSuggestions });
@@ -628,8 +628,8 @@ describe("portrait risk assessment using pinned Responses", () => {
     expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
     for (const i of [0, 1]) {
       const text = wire.body(i).input;
-      expect(text).toContain("先写 businessConstraints");
-      expect(text).toContain('【本次数据实例格式】\n{"businessConstraints":');
+      expect(text).toContain("三个数组缺一不可");
+      expect(text).toContain('【本次数据实例格式】\n{\n  "technicalRisks":');
       expect(text).not.toContain("PRIVATE");
       expect(text).toContain(f.input._originalStoryText);
     }
@@ -701,7 +701,7 @@ describe("portrait risk array bounds", () => {
       expect(text).not.toContain("PRIVATE_REJECTED");
       if (i) {
         expect(text).toContain("maxItems");
-        expect(text).toContain("校验反馈中的键名不能写进回答");
+        expect(text).toContain("路径提到的必填字段仍须输出");
       }
     }
   });
@@ -711,5 +711,40 @@ describe("portrait risk array bounds", () => {
       { text: JSON.stringify({ ...risk, correctionNote: "已经合并" }) }, { text: JSON.stringify(risk) });
     await expect(f.run()).rejects.toMatchObject({ details: { keyword: "additionalProperties" } });
     expect(raw.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe("portrait risk report field order and corrections", () => {
+  it.each(["chat", "responses"])("keeps examples, schema and retry in the same order on %s", async route => {
+    if (route === "responses") vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const missing = { businessConstraints: ["PRIVATE_FAILED"], mitigationSuggestions: ["原回复未列风险"] };
+    const wire = nativeAgent(f, "risk", { text: JSON.stringify(missing) }, { text: JSON.stringify(risk) });
+    await expect(f.run()).resolves.toMatchObject({ riskAssessment: risk });
+    expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
+    for (const i of [0, 1]) {
+      const body = wire.body(i);
+      const text = route === "responses" ? body.input : body.messages[1].content;
+      const schema = route === "responses" ? body.text.format.schema : JSON.parse(text.split("逐项核对英文逗号、引号和括号闭合。\n").at(-1));
+      const example = JSON.parse(text.split("【本次数据实例格式】\n").at(-1).split("\n仅参照键名")[0]);
+      expect(Object.keys(example)).toEqual(schema.required);
+      expect(Object.keys(example)).toEqual(Object.keys(schema.properties));
+      expect(Object.keys(example)).toEqual(Object.keys(risk));
+      expect(text).toContain(f.input._originalStoryText);
+      expect(text).not.toMatch(/PRIVATE_FAILED|校验反馈中的键名不能写进回答|先写 businessConstraints/u);
+      if (i) {
+        expect(text).toContain("RiskAssessor response/technicalRisks");
+        expect(text).toContain("路径提到的必填字段仍须输出");
+      }
+    }
+  });
+  it.each(["chat", "responses"])("does not synthesize missing risks after malformed JSON on %s", async route => {
+    if (route === "responses") vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const missing = { businessConstraints: risk.businessConstraints, mitigationSuggestions: risk.mitigationSuggestions };
+    const wire = nativeAgent(f, "risk", { text: '{"technicalRisks":[' }, { text: JSON.stringify(missing) }, { text: JSON.stringify(risk) });
+    await expect(f.run()).rejects.toMatchObject({ details: { path: "RiskAssessor response/technicalRisks", keyword: "required" } });
+    expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
   });
 });
