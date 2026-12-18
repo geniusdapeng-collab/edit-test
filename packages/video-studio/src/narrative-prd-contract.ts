@@ -410,10 +410,18 @@ export function normalizeNarrativePrdContract(
       const actions = list(scene.actions).filter(isRecord);
       const row = selected?.[index];
       const visualRequirements = [...keyElements, ...actions.map(action => text(action.description)).filter(Boolean)];
+      const specified = [];
       if (row && (row.fields.camera_movement || row.fields.lighting || row.fields.depth_of_field || row.fields.composition)) {
         const facts = ["scene", "action", "camera_movement", "composition", "depth_of_field", "lighting", "color_palette"]
           .map(key => row.fields[key]).filter(Boolean);
-        const details = row.shotId + " 本镜指定画面 " + facts.join(" ");
+        specified.push(row.shotId + " 本镜指定画面 " + facts.join(" "));
+      }
+      if (row?.fields.transition) {
+        specified.push(row.shotId + " 指定转场 " + row.fields.transition);
+        changes.push("controlled-transition-bound");
+      }
+      if (specified.length) {
+        const details = specified.join("；");
         if (visualRequirements.length >= 5) {
           const tail = visualRequirements.splice(4);
           visualRequirements.push([...tail, details].join("；"));
@@ -462,6 +470,9 @@ export function normalizeNarrativePrdContract(
         "精控镜序 " + controls.map((shot, i) => shot.shotId + "（" + text(scenes[i]?.id) + "）").join(" → "),
         "逐场发声预算（不计标点，按平台目标语速估算，最终以实录核验） " + budget.join("。"),
       ];
+      if (controls.some(shot => shot.sound?.split(/[。；;\n]/u).some(part => part.trim().startsWith("镜内发声窗为")))) {
+        locked.push("镜内发声窗只限定人声。现场声和动作声按本镜注明的声源、起止与同步点另行核对，仍须遵守静音和留白要求。");
+      }
       constraints.technicalConstraints = appendTechnicalRules(constraints.technicalConstraints, locked);
       prd.productionConstraints = constraints;
       changes.push("controlled-speech-budget-bound");
@@ -636,6 +647,10 @@ export function normalizeNarrativePrdContract(
     if (!isRecord(bounds) || !["textual-description", "hybrid"].includes(text(bounds.consistencyStrategy))) {
       throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 原生人物一致性策略无法匹配整组参考图");
     }
+    // The native Markdown view omits characterId. Show the same checked
+    // identifier alongside the wardrobe without disclosing profile paths.
+    const actor = characters[0]!;
+    actor.consistencyRequirements = "角色编号 " + actor.characterId + "。" + actor.consistencyRequirements;
     bounds.consistencyStrategy = "hybrid";
     productionConstraints.technicalConstraints = appendTechnicalRules(productionConstraints.technicalConstraints, [portrait.rule]);
     changes.push("happywan-real-portrait-plan-bound");

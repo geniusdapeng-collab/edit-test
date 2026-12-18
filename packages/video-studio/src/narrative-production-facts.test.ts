@@ -124,3 +124,44 @@ describe("G4 selected visual requirements", () => {
     expect(plan.scenes[1]!.visualRequirements.join("")).toContain("静止");
   });
 });
+
+describe("G4 review cues on the original shot", () => {
+  it("shows standalone transitions in scene order, including overrides, without changing a neighbour", () => {
+    const [first, second, third] = metadata.shotControlPlan.shots;
+    const data = { ...metadata, shotControlPlan: { version: 1, scenes: { riverside: { transition: "风停硬切" } },
+      shots: [{ ...first, sceneId: "riverside" }, second,
+        { ...third, sceneId: "riverside", overrides: { transition: "长留收尾" } }] } };
+    const result = normalizeNarrativePrdContract(source, data).prd;
+    const scenes = (result.scenePlan as { scenes: { visualRequirements: string[] }[] }).scenes;
+    expect(scenes.map(s => s.visualRequirements.join(""))).toEqual([
+      expect.stringContaining("A1 指定转场 风停硬切"), "", expect.stringContaining("A3 指定转场 长留收尾"),
+    ]);
+    expect(scenes[2]!.visualRequirements.join("")).not.toContain("风停");
+    expect(normalizeNarrativePrdContract(result, data).prd.scenePlan).toEqual(result.scenePlan);
+  });
+  it("retains the actual cue and distinguishes spoken bounds from action and ambience", () => {
+    const sound = "镜内发声窗为1至4秒。0.5秒水声，5秒脚步。";
+    const data = { ...metadata, shotControlPlan: { version: 1, shots: metadata.shotControlPlan.shots.map(s =>
+      ({ ...s, sound, line: "看看这边。", speech: "voiceover" })) } };
+    const result = normalizeNarrativePrdContract(source, data).prd;
+    expect(JSON.stringify(result.scenePlan)).toContain(sound);
+    expect(JSON.stringify(result.productionConstraints)).toContain("发声窗只限定人声");
+    expect(JSON.stringify(result.productionConstraints)).toContain("现场声和动作声");
+    expect(JSON.stringify(normalizeNarrativePrdContract(source, metadata).prd)).not.toContain("发声窗只限定人声");
+  });
+  it("shows the verified cast ID on the native consistency line without exposing the private digest", () => {
+    const actor = { name: "带路人", id: "guide-2", kind: "authorized-real",
+      builtinCharacterSource: { profileSha256: "b".repeat(64) } };
+    const data = { ...metadata, characters: [actor], brief: { ...brief, constraints: { portraitReuseSha256: "a".repeat(64) } },
+      _workloomRequirementContract: { cast: { mode: "builtin", characters: [actor] },
+        scenes: metadata._workloomRequirementContract.scenes.map((s,i) =>
+          ({ ...s, actions: [{ actorId: i ? "$scene" : actor.id, description: "移动" }] })) },
+      shotControlPlan: undefined };
+    const raw = { ...source, productionConstraints: { modelCapabilityBounds: { consistencyStrategy: "hybrid" } } };
+    const result = normalizeNarrativePrdContract(raw, data).prd;
+    const system = result.characterSystem as { characters: { consistencyRequirements: string }[] };
+    expect(system.characters[0]!.consistencyRequirements).toContain("角色编号 guide-2");
+    expect(system.characters[0]!.consistencyRequirements).not.toContain("b".repeat(64));
+    expect(normalizeNarrativePrdContract(result, data).prd.characterSystem).toEqual(system);
+  });
+});
