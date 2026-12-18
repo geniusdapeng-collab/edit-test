@@ -13,8 +13,8 @@ const examples = {
     painPoints: [], contentExpectations: [marker + "期望一", marker + "期望二"],
   },
   risk: {
-    technicalRisks: [{ risk: marker + "某场具体风险", level: "medium", impact: marker + "对该场的影响" }],
     businessConstraints: [marker + "原文给出的真实限制"],
+    technicalRisks: [{ risk: marker + "某场具体风险", level: "medium", impact: marker + "对该场的影响" }],
     mitigationSuggestions: [marker + "该场可执行的措施"],
   },
   reference: {
@@ -28,6 +28,8 @@ const rules = {
   risk: "【本次响应边界】顶层恰有 technicalRisks、businessConstraints、mitigationSuggestions 三个数组。"
     + "只有 technicalRisks 使用对象，一至五项。每项仅有 risk、level、impact，level 取 high、medium、low 之一。"
     + "businessConstraints 和 mitigationSuggestions 各一至四个纯字符串。每项直接写一句话，场景定位放在句内。"
+    + "先写 businessConstraints，提取本片必须满足的真实限制，至少一条。再写 technicalRisks，最后写 mitigationSuggestions。"
+    + "逐镜核对后合并同类风险，保留每处重要冲突与对应场次。风险、影响和对策分别用短句表达，避免照抄剧本或展开推理。"
     + "不要把约束或建议写成对象，不加场景、人物、证据、状态、结论或其他字段。",
   reference: "仅在 styleReferences 写两至四个手法字符串。另两个数组留空。",
 };
