@@ -255,9 +255,19 @@ type Reply = { text: string; id?: string; status?: number; finish?: string; refu
 function nativeAgent(f: ReturnType<typeof fixture>, name: "audience" | "scene" | "risk", ...replies: Reply[]) {
   // Exercise the real adapter, parser, accounting and JSON Chat request with
   // an in-memory fetch implementation. No server, service account or sockets.
-  const fetchImpl = vi.fn<typeof fetch>(async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     const reply = replies.shift();
     if (!reply) throw new Error("Unexpected " + name + " call");
+    if (new URL(String(url)).pathname === "/responses") {
+      const request = JSON.parse(String(init?.body));
+      return Response.json({
+        id: reply.id ?? name + "-" + replies.length, object: "response", model: "deepseek-flash",
+        status: reply.finish ?? "completed", text: request.text, reasoning: request.reasoning,
+        max_output_tokens: request.max_output_tokens,
+        output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text }] }],
+        usage: { input_tokens: 120, output_tokens: 80, total_tokens: reply.total ?? 200 },
+      }, { status: reply.status ?? 200 });
+    }
     return new Response(JSON.stringify({
       id: reply.id ?? name + "-" + replies.length, object: "chat.completion", model: "deepseek-flash",
       choices: [{ index: 0, finish_reason: reply.finish ?? "stop",
@@ -531,5 +541,44 @@ describe("G3 portrait native Chat JSON", () => {
     await expect(f.run()).rejects.toThrow("REQUIREMENT_SCENE_UNVERIFIED");
     expect(raw.fetchImpl).toHaveBeenCalledTimes(1);
     expect(f.prompts).toHaveLength(1);
+  });
+});
+
+describe("portrait risk assessment using pinned Responses", () => {
+  it("measures both distinct requests, corrects after the final story, keeps the original high risk", async () => {
+    vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const wire = nativeAgent(f, "risk", { text: JSON.stringify({ ...risk, PRIVATE_FIELD: "隐私" }) }, { text: JSON.stringify(risk) });
+    await expect(f.run()).resolves.toMatchObject({ riskAssessment: risk });
+    expect(wire.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(wire.sink.recordModelTrace).toHaveBeenCalledTimes(2);
+    const [first, next] = [wire.body(0), wire.body(1)];
+    expect(first.text.format).toMatchObject({ name: "workloom_risk_assessor", type: "json_schema",
+      schema: { additionalProperties: false, properties: { technicalRisks: { items: { additionalProperties: false } } } } });
+    expect(first.text).toEqual(next.text);
+    expect(first.input).toContain(f.input._originalStoryText);
+    expect(first.input).not.toContain("上一次原生需求");
+    expect(next.input.indexOf("上一次原生需求")).toBeGreaterThan(next.input.indexOf(f.input._originalStoryText));
+    expect(next.input).toContain("additionalProperties");
+    expect(next.input).not.toMatch(/PRIVATE_FIELD|隐私/);
+  });
+
+  it.each([
+    [{ finish: "incomplete" }, 1], [{ status: 502 }, 1], [{ total: 1 }, 1], [{ id: "copy" }, 2],
+  ] as const)("blocks an unverifiable native receipt %j without falling through to Chat", async (change, count) => {
+    vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "json_schema");
+    const f = fixture();
+    const raw = nativeAgent(f, "risk", { text: JSON.stringify({ ...risk, extra: 1 }), ...change },
+      { text: JSON.stringify(risk), id: "copy" });
+    await expect(f.run()).rejects.toThrow();
+    expect(raw.fetchImpl).toHaveBeenCalledTimes(count);
+    expect(raw.fetchImpl.mock.calls.every(([url]) => String(url).endsWith("/responses"))).toBe(true);
+  });
+
+  it("rejects invalid configuration before dispatch", async () => {
+    vi.stubEnv("WORKLOOM_VIDEO_RISK_RESPONSE_FORMAT", "invalid");
+    const f = fixture();
+    await expect(f.run()).rejects.toMatchObject({ code: "REQUIREMENT_VENDOR_UNAVAILABLE" });
+    expect(f.prompts).toHaveLength(0);
   });
 });
