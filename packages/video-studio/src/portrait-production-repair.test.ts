@@ -103,6 +103,29 @@ describe("measured native portrait design", () => {
     expect(f.prompts.at(-1)).toContain("水滴声");
     expect(f.prompts.at(-1)).toContain("【JSON Schema 输出约束】");
   });
+  it("keeps the full batch and source but removes unrelated audio examples", async () => {
+    const f = design([sound]);
+    await expect(f.run()).resolves.toMatchObject({ success: true });
+    const audio = f.prompts.filter(p => p.includes("## 镜头场景"));
+    expect(audio).toHaveLength(1);
+    const text = audio[0]!;
+    expect(text).toContain("仅在 shots 中依次写 2 项");
+    expect(text).not.toMatch(/蝉鸣|号子|60秒短片|SC01|low\/medium\/high/);
+    expect(text).toContain("水滴落入池塘");
+    const structure = JSON.parse(text.slice(text.indexOf("{", text.lastIndexOf("【JSON Schema 输出约束】"))));
+    expect(structure.properties.shots).toMatchObject({ minItems: 2, maxItems: 2, items: {
+      required: ["shotId", "backgroundSound", "backgroundSoundString"],
+      properties: { shotId: { enum: shots.map(s => s.shotId) }, backgroundSound: {
+        required: ["environment", "description", "intensity", "spatialLayer", "frequencySignature"] } },
+    } });
+  });
+  it.each(["syntax", "receipt", "order"])("exposes safe audio %s diagnostics without saving a fallback", async kind => {
+    const f = design(kind === "receipt" ? [" "] : ["{", kind === "syntax" ? '{"PRIVATE":' : { shots: [...sound.shots].reverse() }]);
+    const code = kind === "syntax" ? "DESIGN_JSON_SYNTAX" : kind === "receipt" ? "DESIGN_RECEIPT_UNVERIFIED" : "DESIGN_SHOT_ORDER_INVALID";
+    await expect(f.run()).rejects.toMatchObject({ code, message: expect.not.stringContaining("PRIVATE") });
+    expect(f.saveCheckpoint).not.toHaveBeenCalled();
+    expect(f.prompts.filter(p => p.includes("## 镜头场景"))).toHaveLength(kind === "receipt" ? 1 : 2);
+  });
   it.each(["unknown", "bad-correction", "malformed-review", "critical", "other-id"])(
     "stops without a checkpoint or another verdict for %s", async kind => {
       const issue = { severity: kind === "critical" ? "critical" : "warning",

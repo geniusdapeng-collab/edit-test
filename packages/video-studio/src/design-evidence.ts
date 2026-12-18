@@ -122,15 +122,24 @@ function portraitShape(agent: string, ids: string[]) {
       },
     } } };
   }
-  return { shots: ids.map(shotId => agent === "audioDesign" ? {
-    shotId, backgroundSound: { environment: "", description: "", intensity: "", spatialLayer: "", frequencySignature: "" },
-    backgroundSoundString: "",
-  } : {
+  if (agent === "audioDesign") {
+    const detail = { environment: { type: "string" }, description: { type: "string", minLength: 1 },
+      intensity: { enum: ["low", "medium", "high"] }, spatialLayer: { enum: ["foreground", "midground", "background"] },
+      frequencySignature: { enum: ["low", "mid", "high", "full-spectrum"] } };
+    const fields = { shotId: { enum: ids },
+      backgroundSound: { type: "object", properties: detail, required: Object.keys(detail), additionalProperties: false },
+      backgroundSoundString: { type: "string", minLength: 1 } };
+    return { type: "object", required: ["shots"], additionalProperties: false, properties: {
+      shots: { type: "array", minItems: ids.length, maxItems: ids.length,
+        items: { type: "object", required: Object.keys(fields), properties: fields, additionalProperties: false } },
+    } };
+  }
+  return { shots: ids.map(shotId => ({
     shotId, camera: { shot_size: "", movement: "", angle: "", lens: "", speed: "" }, cameraString: "",
     lighting: { key_light: "", fill_light: "", time_of_day: "", atmosphere: "" }, lightingString: "",
     composition: "", color_palette: "", depth_of_field: "",
     timeline: [{ segment: 1, timeRange: "", cameraMovement: "", shotType: "", purpose: "" }],
-  }) };
+  })) };
 }
 
 async function portraitDesign(receiver: Row, call: Function, args: unknown[], name: string,
@@ -147,11 +156,25 @@ async function portraitDesign(receiver: Row, call: Function, args: unknown[], na
   const example = review ? '["SC01", "SC02"]' : '"SC01"';
   const header = Reflect.apply(system, receiver, []);
   if (typeof header !== "string" || header.split(example).length !== 2) return failed("DESIGN_TEMPLATE_INVALID", name);
-  local._getSystemPrompt = () => header.replace(example, () => JSON.stringify(review ? ids.slice(0, 2) : ids[0]));
+  const audio = name === "audioDesign";
+  // The native audio template embeds a single shot and unrelated signature
+  // sounds. Keep its actual source, PRD and per-shot controls before the task.
+  const task = audio ? prompt.lastIndexOf("\n## 任务\n为每个镜头设计环境音效。") : -1;
+  if (audio && (task < 0 || task !== prompt.lastIndexOf("\n## 任务") || !header.includes("输出JSON格式:"))) {
+    return failed("DESIGN_TEMPLATE_INVALID", name);
+  }
+  local._getSystemPrompt = () => audio
+    ? "你是本片的声音设计师。按实际场景的空间、情绪与节拍设计声音，用完整 JSON 返回逐镜结果。"
+    : header.replace(example, () => JSON.stringify(review ? ids.slice(0, 2) : ids[0]));
   const rules = "\n本批镜号为 " + JSON.stringify(ids) + "。保留原镜号中的前后缀和分隔符。"
     + (review ? "逐项如实报告连续性问题和严重程度，affectedShots 逐个列出实际受影响的镜号。确无问题时 issues 为空数组。"
       : "按原序逐镜填写。保持已审人物、物件、动作起止和时点，区分画外、现场与同步发声，不凭空添加人物、口型或声源。"
-        + (name === "audioDesign" ? "逐镜填写完整声场和对应文字描述，声效与实际事件同步，同一动作只触发一次。" : "时间轴按实际时长分段。"))
+        + (audio ? "\n仅在 shots 中依次写 " + ids.length + " 项。每个镜号只出现一次。保留 PRD 已审声音约束和现场声的起止、次数、强弱、远近。"
+          + "声效与实际事件同步，旁白只作避让依据，不重复抄录。逐镜遵守各自的留白和配乐限制。"
+          + "\n每项只有 shotId、backgroundSound、backgroundSoundString 三个同级字段。"
+          + "在 backgroundSound 中填写环境、简短描述、强度、空间层次和频段。"
+          + "在其外用一个完整短句写 backgroundSoundString，点明声源和声画关系。各项独立成行。"
+          : "时间轴按实际时长分段。"))
     + "仅返回完整 JSON 对象。正文引语使用中文引号，成员间用英文逗号，检查对象与数组逐层闭合。";
   const end = review ? prompt.length : prompt.lastIndexOf("\n输出JSON:");
   if (end < 0 || end <= prompt.lastIndexOf("\n## 任务") || prompt.slice(end + 1).includes("\n")) {
@@ -174,7 +197,7 @@ async function portraitDesign(receiver: Row, call: Function, args: unknown[], na
         check();
         const correct = productionCorrection(send, opts);
         let result = await send(text, shape, opts);
-        if (!nativeProductionResponseCurrent(result)) return rejected;
+        if (!nativeProductionResponseCurrent(result)) return failed("DESIGN_RECEIPT_UNVERIFIED", name);
         // A review cannot be reissued to obtain a different verdict. Even a
         // malformed verdict must stop the run before the checkpoint.
         if (!review) {
@@ -192,18 +215,23 @@ async function portraitDesign(receiver: Row, call: Function, args: unknown[], na
               + "）。按以上完整资料重新输出同一批设计，只修正结构和缺项。逐镜核对下方模板中的镜号。", shape);
           }
         }
-        if (!row(result) || result.success !== true || !row(result.data)) return rejected;
+        if (nativeReasonFailure(result) === "json-syntax") return failed("DESIGN_JSON_SYNTAX", name);
+        if (!row(result) || result.success !== true || !row(result.data)) return failed("DESIGN_BODY_INVALID", name);
         if (!review) verifyRaw(name, ids, { result: result.data });
         verified = result.data;
         return result;
       } catch (error) {
-        if (error instanceof CinematicSkillError) failure = error;
-        return rejected;
+        const code = error instanceof Error && error.message === "PRODUCTION_CORRECTION_EXPIRED"
+          ? "DESIGN_CORRECTION_EXPIRED" : error instanceof Error && error.message === "PRODUCTION_CORRECTION_UNVERIFIED"
+            ? "DESIGN_CORRECTION_UNVERIFIED" : "DESIGN_DISPATCH_FAILED";
+        failure = error instanceof CinematicSkillError ? error : new CinematicSkillError(code, name, "unverified");
+        return { ...rejected, error: failure.code };
       }
     };
     return privateEngine;
   };
-  const response = await Reflect.apply(call, local, [prompt.slice(0, end) + rules, schema, fallback,
+  const source = audio ? prompt.slice(0, task) + "\n## 任务\n为每个镜头设计环境音效。" : prompt.slice(0, end);
+  const response = await Reflect.apply(call, local, [source + rules, schema, fallback,
     { ...(row(options) ? options : {}), critical: false, maxRetries: 1 }]);
   if (failure) throw failure;
   if (!verified || response?.degraded || response?.result !== verified) return failed("DESIGN_RESPONSE_UNVERIFIED", name);
