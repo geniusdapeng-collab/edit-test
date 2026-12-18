@@ -1,4 +1,4 @@
-import { platformIdOf, speechRateProfile } from "./platform-intent.js";
+import { platformIdOf, speechRateProfile, spokenUnits } from "./platform-intent.js";
 import { resolveSpeechDirection } from "./speech-direction.js";
 
 type Row = Record<string, unknown>;
@@ -37,6 +37,29 @@ export function narrativeDelivery(brief: Row, intent: string) {
       + (speech.mode === "silent" ? "" : "配音基础速率 " + rate.ttsSpeed + "×，目标 " + rate.target
         + " 字/秒，上限 " + rate.max + " 字/秒。逐场按扣除留白后的可用时间核对，保留指定原句，不靠加速补救。") : "",
   };
+}
+
+/** A cue is opt-in. Never treat ordinary prose or a time in dialogue as
+ * a timing constraint. Use integer milliseconds to avoid rounding away
+ * an overrun at either boundary. */
+export function speechBudget(shot: { shotId: string; duration: number; line: string | null; sound?: string }, platform: string) {
+  const cues = shot.sound?.split(/[。；;\n]/u).map(s => s.trim()).filter(s => s.startsWith("镜内发声窗为")) ?? [];
+  const rate = speechRateProfile(platformIdOf(platform));
+  const units = spokenUnits(shot.line ?? "");
+  const need = Math.ceil(units * 1000 / rate.target);
+  const prefix = shot.shotId + " 镜长" + shot.duration + "秒";
+  if (!cues.length) return prefix + (units
+    ? "，" + units + "字，按" + rate.target + "字/秒估需" + need / 1000 + "秒，发声起止按原声音要求核验"
+    : "，无台词");
+  const pair = /^镜内发声窗为(\d{1,4}(?:\.\d{1,3})?)至(\d{1,4}(?:\.\d{1,3})?)秒$/u.exec(cues[0]!);
+  const start = Math.round(Number(pair?.[1]) * 1000), end = Math.round(Number(pair?.[2]) * 1000);
+  const available = end - start, tail = shot.duration * 1000 - end;
+  if (cues.length !== 1 || !pair || !units || tail < 0 || available < need) {
+    throw new Error("CONTROL_SPEECH_WINDOW: " + shot.shotId + " 需要唯一、镜内且足以按目标语速念完原句的发声窗口");
+  }
+  return prefix + "，镜内" + start / 1000 + "至" + end / 1000 + "秒发声，首尾人声留白各"
+    + start / 1000 + "和" + tail / 1000 + "秒，可用" + available / 1000 + "秒，"
+    + units + "字，按" + rate.target + "字/秒估需" + need / 1000 + "秒，窗内余量" + (available - need) / 1000 + "秒";
 }
 
 /** Only positive, stand-alone master-duration declarations in generated

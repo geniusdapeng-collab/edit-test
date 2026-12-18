@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { narrativeShotControls } from "./narrative-shot-controls.js";
-import { controlTime, masterDuration, narrativeBriefDirections, narrativeDelivery } from "./narrative-production-facts.js";
+import { controlTime, masterDuration, narrativeBriefDirections, narrativeDelivery, speechBudget } from "./narrative-production-facts.js";
 import { resolveSpeechDirection } from "./speech-direction.js";
 import { visualDirection } from "./visual-grounding.js";
 import { normalizePrdProductionProfile } from "./prd-authority.js";
@@ -134,7 +135,7 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
   const rule = "HappyWan 真人出镜场次（" + present.join("、") + "）的每个镜头必须绑定" + name
     + "同一档案中按本次授权清单顺序选定的整组 JPEG reference_image，不增减、不调序，禁止退回纯文字。"
     + (absent.length ? "无人场次（" + absent.join("、") + "）不挂人像。" : "")
-    + "G5 仍须逐张核验本次选图的复用回执。";
+    + "按本次清单取图，不能把档案库总数当作本次选图数量。G5 仍须逐张核验本次选图的复用回执。";
   const directions = [
     "本次 G3 已审场景是创作依据。受众假设和通用示例不能新增情节、台词、人物、片名或导演。",
     "客户原文 " + JSON.stringify(typeof metadata.customerOriginalIntent === "string" ? metadata.customerOriginalIntent : ""),
@@ -150,7 +151,10 @@ function realPortraitPlan(metadata: RecordValue, scenes: RecordValue[]) {
     "逐场核对 dialogue、audioRequirements 和 soundDesign 中的声源与动作。无台词时 dialogue 为空字符串，保留原生环境声和同步动作声，不加人声。"
       + "后期字幕、配乐与原片分列，不能把字幕或核心信息自动改作口播。",
   ].join("\n");
-  return { rule, directions };
+  // An identifier on the review sheet can be recomputed by the host.
+  // No private path, authorization hash or receipt enters the writing prompts.
+  const reference = createHash("sha256").update("portrait-plan/v1:" + text(brief.constraints.portraitReuseSha256)).digest("hex").slice(0, 24);
+  return { rule: rule + "本次定妆照复用清单引用号 REF-" + reference + "，以原清单为核验依据。", directions };
 }
 
 interface ShotBounds {
@@ -186,6 +190,7 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
   if (!isRecord(metadata) || !isRecord(metadata.pipelineRoute) || metadata.pipelineRoute.kind !== "narrative"
     || !isRecord(metadata.brief) || metadata.brief.videoModelId !== "happywan") return generator;
   const scenes = contractScenes(metadata);
+  const platform = text(metadata.brief.platform);
   const portrait = realPortraitPlan(metadata, scenes);
   if (!scenes.length) return generator;
   const controls = orderedControls(metadata, scenes);
@@ -211,6 +216,9 @@ export function narrativeProductionView(generator: RecordValue, metadata: unknow
       + "按原时段设置 timeOfDay，继承光向、台词原句、音源、动作起止及次数，空值不编对白。"
       + JSON.stringify(controls.map((shot, i) => ({ ...shot, sceneId: productionId(i) })))
       : bounds && capacity ? `每镜 ${bounds.minShotSeconds}–${bounds.maxShotSeconds} 整秒，全片独立镜头可行范围 ${capacity}。按各场动作与时长预估 estimatedShots。容量只表示时长边界，勿照抄示例镜数或把景别变化逐个算作切镜。最终切点由编剧按已审约束确定。` : "",
+    controls ? "按本镜 sound、voice 和 purpose 逐项核算。全片提到的声源不必出现在每一镜，保留指定的留白和先后。"
+      + "镜内发声窗以秒计，只约束人声。画外独白保留原句，写为旁白，不要求口型。"
+      + controls.map(shot => speechBudget(shot, platform)).join("。") : "",
     "audioRequirements 逐场对应本场动作。soundDesign 写清如何按动作时点核验声音起止与画面同步，保留原始声音要求。",
     portrait?.directions,
     portrait ? "" : resolveSpeechDirection(metadata.brief, text(metadata.customerOriginalIntent)).instruction,
@@ -318,6 +326,19 @@ function stripSubtitleArray(value: unknown): string[] {
     .filter(Boolean);
 }
 
+// G4 can display at most five technical entries. Pack only host rows
+// into the final slot and keep existing rules and re-normalization stable.
+function appendTechnicalRules(existing: unknown, rules: string[]) {
+  const rows = [...list(existing)];
+  for (const rule of rules) {
+    if (rows.some(row => typeof row === "string" && (row === rule || row.split("\n").includes(rule)))) continue;
+    if (rows.length < 5) rows.push(rule);
+    else if (rows.length === 5 && typeof rows[4] === "string") rows[4] += "\n" + rule;
+    else throw new Error("NARRATIVE_DELIVERY_CONFLICT: 制作约束无法绑定到已审场次");
+  }
+  return rows;
+}
+
 function maxMetric(a: unknown, b: unknown): number {
   const left = typeof a === "number" && Number.isFinite(a) ? a : 0;
   const right = typeof b === "number" && Number.isFinite(b) ? b : 0;
@@ -374,6 +395,7 @@ export function normalizeNarrativePrdContract(
     const hints = brief.videoModelId === "happywan" ? orderedProductionRows(previousMapping, scenes, "shotMapping") : null;
     if (orderedScenes) changes.push("scene-sound-bound-by-id");
     const controls = orderedControls(metadata, scenes);
+    const budget = controls?.map(shot => speechBudget(shot, text(brief.platform)));
     const normalizedScenes = scenes.map((scene, index) => {
       const previous = orderedScenes?.[index] ?? previousScenes.find((entry) => text(entry.sceneId) === text(scene.id)) ?? previousScenes[index] ?? {};
       const control = controls?.[index];
@@ -388,6 +410,12 @@ export function normalizeNarrativePrdContract(
         sequence: index + 1,
         ...(time ? { timeOfDay: time } : {}),
         ...(control ? { dialogue: control.line ?? "" } : {}),
+        ...(control?.sound && control.speech && !control.events?.length && !control.overrides?.audio
+          ? { audioRequirements: [
+            control.sound,
+            control.speech === "voiceover" ? "画外旁白，不对口型" : control.speech === "sync" ? "同期对白" : "无人声台词",
+            ...[control.voice, budget?.[index]].filter(Boolean),
+          ] } : {}),
         duration: Number(scene.duration),
         purpose: text(scene.purpose),
         setting: keyElements.join("；"),
@@ -415,6 +443,26 @@ export function normalizeNarrativePrdContract(
       changes.push("scene-contract-normalized");
     }
     prd.scenePlan = { ...scenePlan, scenes: normalizedScenes, shotMapping: mapping };
+    if (controls && budget) {
+      const constraints = isRecord(prd.productionConstraints) ? prd.productionConstraints : {};
+      const locked = [
+        "精控镜序 " + controls.map((shot, i) => shot.shotId + "（" + text(scenes[i]?.id) + "）").join(" → "),
+        "逐场发声预算（不计标点，按平台目标语速估算，最终以实录核验） " + budget.join("。"),
+      ];
+      constraints.technicalConstraints = appendTechnicalRules(constraints.technicalConstraints, locked);
+      prd.productionConstraints = constraints;
+      changes.push("controlled-speech-budget-bound");
+      if (controls.every(shot => shot.sound && shot.speech && !shot.events?.length && !shot.overrides?.audio)) {
+        const audio = isRecord(prd.audioSpecification) ? prd.audioSpecification : {};
+        audio.soundDesign = controls.map(shot => shot.shotId + " " + shot.sound).join(" ");
+        audio.audioMood = "按逐镜声场和指定动作起落，保持各镜的留白，不跨镜复制环境声";
+        // The native reference list allows at most three entries. This
+        // ordered cue sheet is a single source, including repeated sounds.
+        audio.audioReferences = [audio.soundDesign];
+        prd.audioSpecification = audio;
+        changes.push("controlled-sound-sources-bound");
+      }
+    }
     const creative = isRecord(prd.creativeCore) ? prd.creativeCore : {};
     const first = normalizedScenes[0]!;
     const firstActions = list(first.contractActions).filter(isRecord).map((action) => text(action.description)).filter(Boolean);
@@ -564,8 +612,7 @@ export function normalizeNarrativePrdContract(
       throw new Error("NARRATIVE_PORTRAIT_UNVERIFIED: 原生人物一致性策略无法匹配整组参考图");
     }
     bounds.consistencyStrategy = "hybrid";
-    const rules = list(productionConstraints.technicalConstraints);
-    if (!rules.includes(portrait.rule)) productionConstraints.technicalConstraints = [...rules, portrait.rule];
+    productionConstraints.technicalConstraints = appendTechnicalRules(productionConstraints.technicalConstraints, [portrait.rule]);
     changes.push("happywan-real-portrait-plan-bound");
   }
   const delivery = isRecord(prd.deliveryStandard) ? prd.deliveryStandard : {};

@@ -54,7 +54,9 @@ function portraitThemeRules(metadata: RecordValue): string {
     "单人授权只允许本次合同中的主角。完整阅读原文、选角和档案。题材从原题与客户创作意图提炼，人物兴趣不能替代题材。",
     "description 只写原创可拍的动作、变化和结果。不复制档案、合同 JSON、需求口径、制作参数或示例。人物资料中的引语不等于指定台词。",
     "dialogue_requirement 写清声源、语言、说话动机与场次。" + resolveSpeechDirection(brief, text(metadata.customerOriginalIntent)).instruction,
-    "special_notes 写可核验的造型、道具、动作连续性与节奏。按动作起落、信息变化与停顿安排节奏，不得均分，不预设镜数或逐镜秒数。",
+    metadata.shotControlPlan
+      ? "本次已有逐镜精控。顺序、声源和画外独白依逐镜表，不要把素材举例的次序当作镜序。special_notes 只写造型、空间和动作衔接，不另列镜序或发声清单。"
+      : "special_notes 写可核验的造型、道具、动作连续性与节奏。按动作起落、信息变化与停顿安排节奏，不得均分，不预设镜数或逐镜秒数。",
     "仅输出单层 JSON 对象，theme、type、description、tone、visual_style、dialogue_requirement、special_notes 均为非空字符串。",
     Number.isFinite(duration) && duration > 0 ? "总时长按本次简报 " + duration + " 秒，duration_sec 使用该数值。" : "",
   ].filter(Boolean).join("\n");

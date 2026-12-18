@@ -48,6 +48,10 @@
 - 请求已发出后客户端断开，网关仍处理该笔回执。结果未知时保留预占并冻结，后续请求禁止发出。客户端超时本身无法判断请求是否已发出。先核对原账本与原始请求摘要，切勿重发。
 - `GET /budget/status` 与 `GET /models` 可独立查询。开启时前者额外提供 `textQueue.active`、`waiting`、`maxWaiting` 和 `maxWaitMs`，分别表示是否正处理一笔、等待笔数、等待数上限及等待时限（毫秒）。[串行专项回归](../scripts/tools/provider-budget-serial.test.ts)使用本地模拟供应商。
 
+### 逐镜旁白与声音审核
+
+HappyWan 叙事分镜的 sound 可选用独立短句 `镜内发声窗为1.5至4秒。` 指明本镜相对时间，最多三位小数。每镜至多一段，需有台词。制作规格会扣除首尾留白，按目标平台语速核算原句所需秒数，超出本镜或目标语速容量时拒绝。普通自然语言继续交给原有审查，不自动推断发声秒点。精控场景继承逐镜声音、目的和声源。真人定妆的引用编号为本次复用清单的 SHA-256，仍须核对每张原图和随后发单时的原有授权。
+
 ### 同一叙事项目中断后复用写稿结果
 
 这是本机隔离服务的可选能力。仅在原任务的纯文字、显式限额、串行网关上，保留原参数并追加 `--profile workflow-v2 --serialize-text 1 --resume-narrative TENANT/WORKSPACE/PROJECT`，已存在的参数只写一次。只在网关进程通过 `WORKLOOM_BUDGET_NARRATIVE_KEY` 提供独立的 32 字节随机密钥，编码为 64 位小写十六进制。不要把密钥交给 Studio 或写入仓库。Studio 只拿本地令牌和 `WORKLOOM_NARRATIVE_RESUME_SCOPE=TENANT/WORKSPACE/PROJECT`，网关根地址须为本机 HTTP 回环地址，端口大于 1023。仅用于该项目的独立实例。恢复时使用同一把密钥和原路径。密钥丢失、账本不符或缓存损坏时先停发核查，不新建账本绕过。

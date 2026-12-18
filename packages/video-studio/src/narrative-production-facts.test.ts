@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { narrativeBriefDirections, narrativeDelivery, masterDuration, controlTime } from "./narrative-production-facts.js";
+import { narrativeBriefDirections, narrativeDelivery, masterDuration, controlTime, speechBudget } from "./narrative-production-facts.js";
 import { normalizeNarrativePrdContract } from "./narrative-prd-contract.js";
 
 const brief = { platform: "抖音", aspectRatio: "9:16", duration: 30, videoModelId: "happywan", productionRequirements: {
@@ -56,5 +56,38 @@ describe("one production brief before G4", () => {
     expect(narrativeDelivery(brief, "").pace).toContain("4.8 字/秒");
     expect(narrativeDelivery({ ...brief, audio:false }, "").pace).not.toContain("配音");
     expect(narrativeDelivery({ ...brief, productionRequirements:{...brief.productionRequirements, titleCard:true} }, "").overlay).toBe("");
+  });
+});
+
+describe("explicit local audio cues", () => {
+  const shot = { shotId: "A1", duration: 6, line: "看，雨停了！", sound: "近处雨声轻落。镜内发声窗为1.5至4秒。尾声留白。" };
+  it("uses local milliseconds, skips punctuation, rounds up and accounts for both quiet parts", () => {
+    expect(speechBudget(shot, "抖音")).toContain("首尾人声留白各1.5和2秒，可用2.5秒，4字，按4.8字/秒估需0.834秒，窗内余量1.666秒");
+    expect(speechBudget({ ...shot, sound: "镜内发声窗为0至0.834秒" }, "抖音")).toContain("窗内余量0秒");
+    expect(speechBudget({ ...shot, sound: "脚步声", line: null }, "抖音")).toContain("无台词");
+    expect(speechBudget({ ...shot, line: "镜内发声窗为1至5秒", sound: "风声" }, "抖音")).not.toContain("窗内余量");
+  });
+  it.each(["0至0.833秒", "6至7秒", "1.2至1.2秒", "3至2秒", "-1至2秒", "一至五秒", "1至2秒。镜内发声窗为2至3秒"])(
+    "rejects an ambiguous or impossible cue %s", window => {
+      expect(() => speechBudget({ ...shot, sound: "镜内发声窗为" + window }, "抖音")).toThrow("CONTROL_SPEECH_WINDOW");
+    });
+  it("never fabricates speech for a silent line", () => {
+    expect(() => speechBudget({ ...shot, line: null }, "抖音")).toThrow("CONTROL_SPEECH_WINDOW");
+  });
+  it("renders the approved sound by shot without contaminating adjacent shots or changing source", () => {
+    const data = { ...metadata, shotControlPlan: { version: 1, shots: metadata.shotControlPlan.shots.map((s, i) => ({
+      ...s, line: shot.line, speech: "voiceover", sound: shot.sound + "声场" + i,
+    })) } };
+    const input = { ...source, productionConstraints: { technicalConstraints: ["规则1","规则2","规则3","规则4","规则5"] },
+      audioSpecification: { soundDesign: "错误的跨镜声源" } };
+    const result = normalizeNarrativePrdContract(input, data).prd;
+    expect(result.audioSpecification).toMatchObject({ soundDesign: expect.stringContaining("A1 近处雨声") });
+    expect(result.audioSpecification).toMatchObject({ audioReferences: [expect.stringContaining("声场2")] });
+    expect(result.productionConstraints).toMatchObject({ technicalConstraints: ["规则1","规则2","规则3","规则4",expect.stringContaining("规则5")] });
+    expect(JSON.stringify(result.scenePlan)).toContain("窗内余量1.666秒");
+    expect(JSON.stringify(result.productionConstraints)).toContain("A2（scene-1）");
+    expect(JSON.stringify(result)).not.toContain("错误的跨镜声源");
+    expect(JSON.stringify(input)).toContain("错误的跨镜声源");
+    expect(normalizeNarrativePrdContract(result,data).prd.productionConstraints).toEqual(result.productionConstraints);
   });
 });
