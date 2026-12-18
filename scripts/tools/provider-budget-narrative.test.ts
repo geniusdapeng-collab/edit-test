@@ -109,6 +109,27 @@ describe("narrative pre-G6 local recovery", () => {
     expect(await status(server)).toMatchObject({ narrative: { hits: 1, scopeSha256: digest(scopePin) }, usage: { llmCalls: 1 } });
   });
 
+  it("resumes measured native audio in another run only, without widening the writer allowlist", async () => {
+    const sound = { shots: [{ shotId: "S1", backgroundSoundString: "水面有一声轻响。", backgroundSound: {
+      environment: "清晨", description: "水滴落入水面", intensity: "low", spatialLayer: "foreground", frequencySignature: "mid",
+    } }] };
+    const provider = vi.fn(async () => Response.json(answer(JSON.stringify(sound))));
+    const path = location(), server = await gate(provider, path);
+    const body = wire("你是一位专业的声音设计师，精通影视声音设计和视听融合理论。\n## 镜头场景\nS1");
+    const first = run();
+    const original = await post(server, body, first);
+    expect(original).toMatchObject({ status: 200, reused: null });
+    const before = readFileSync(path);
+    expect((await post(server, body, first)).status).toBe(409);
+    expect(await post(server, body)).toMatchObject({ status: 200, body: original.body, reused: digest(body) });
+    expect(readFileSync(path)).toEqual(before);
+    expect(provider).toHaveBeenCalledOnce();
+    const other = wire("你是本片的声音设计师。\n## 镜头场景\nS1");
+    expect((await post(server, other)).status).toBe(200);
+    expect((await post(server, other)).status).toBe(409);
+    expect(provider).toHaveBeenCalledTimes(2);
+  });
+
   it("restarts with an unchanged original ledger and only replays authenticated new responses from a later run", async () => {
     const path = location(), provider = upstream();
     const old = await gate(provider, path, { narrative: undefined });
@@ -233,7 +254,7 @@ describe("narrative pre-G6 local recovery", () => {
 });
 
 describe("native Studio writer and independent review dispatches", () => {
-  it("reuses a measured scene and chat reply but independently re-evaluates risk and continuity after restart", async () => {
+  it("resumes writing and independently evaluates risk, continuity and shot fields after restart", async () => {
     const path = location(), traces: ModelTrace[] = [], inputs: string[] = [];
     const fixed = (n: number) => ({ type: "number", minimum: n, maximum: n });
     const segment = { type: "object", required: ["duration"], properties: { duration: fixed(10) } };
@@ -249,6 +270,7 @@ describe("native Studio writer and independent review dispatches", () => {
       const req = JSON.parse(Buffer.from(init!.body as Uint8Array).toString());
       const input: string = req.input ?? req.messages[1].content;
       const id = "offline-" + inputs.push(input);
+      if (input.startsWith("请对以下镜头提示词")) return Response.json({ ...answer('{"issues":[]}'), id });
       if (!req.text) return Response.json({ ...answer(input.startsWith(prompt) ? undefined : '{"review":{"issues":[]}}'), id });
       const content = req.text.format.name === scene.name ? sceneData : riskData;
       return Response.json({ id, object: "response", model: DEEPSEEK_MODEL, status: "completed", text: req.text,
@@ -283,13 +305,16 @@ describe("native Studio writer and independent review dispatches", () => {
       const continuity = await engine.reasonStructured("你是一位资深的电影剪辑师和剧本医生。审查整个视频", { review: { issues: [] } });
       expect(continuity.success, continuity.error).toBe(true);
       expect(nativeChatJsonObjectRouteCurrent(engine, continuity)).toBe(true);
-      expect(inputs.slice(-2).every(text => text.includes(id))).toBe(true);
-      expect(await status(server)).toMatchObject({ narrative: { hits: 2 * i }, usage: { llmCalls: 4 + 2 * i }, reserved: { calls: 0 } });
+      const fields = await engine.reason('请对以下镜头提示词进行语义一致性检查：\n\n{"shotId":"S1"}',
+        { systemPrompt: "你是 AI 视频生成提示词的质量审核专家，独立评审。", forceJson: true });
+      expect(fields.success, fields.error).toBe(true);
+      expect(inputs.slice(-3).every(text => text.includes(id))).toBe(true);
+      expect(await status(server)).toMatchObject({ narrative: { hits: 2 * i }, usage: { llmCalls: 5 + 3 * i }, reserved: { calls: 0 } });
       await server.close();
     }
     expect(inputs.slice(0, 2).every(text => !text.includes("RUN-"))).toBe(true);
-    expect(traces).toHaveLength(8);
+    expect(traces).toHaveLength(10);
     expect(traces.filter(t => t.reused)).toHaveLength(2);
-    expect(provider).toHaveBeenCalledTimes(6);
+    expect(provider).toHaveBeenCalledTimes(8);
   });
 });

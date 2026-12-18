@@ -164,13 +164,14 @@ async function portraitDesign(receiver: Row, call: Function, args: unknown[], na
     return failed("DESIGN_TEMPLATE_INVALID", name);
   }
   local._getSystemPrompt = () => audio
-    ? "你是本片的声音设计师。按实际场景的空间、情绪与节拍设计声音，用完整 JSON 返回逐镜结果。"
+    ? header.split("\n", 1)[0] + "\n按实际场景的空间、情绪与节拍设计声音，用完整 JSON 返回逐镜结果。"
     : header.replace(example, () => JSON.stringify(review ? ids.slice(0, 2) : ids[0]));
   const rules = "\n本批镜号为 " + JSON.stringify(ids) + "。保留原镜号中的前后缀和分隔符。"
     + (review ? "逐项如实报告连续性问题和严重程度，affectedShots 逐个列出实际受影响的镜号。确无问题时 issues 为空数组。"
       : "按原序逐镜填写。保持已审人物、物件、动作起止和时点，区分画外、现场与同步发声，不凭空添加人物、口型或声源。"
         + (audio ? "\n仅在 shots 中依次写 " + ids.length + " 项。每个镜号只出现一次。保留 PRD 已审声音约束和现场声的起止、次数、强弱、远近。"
-          + "声效与实际事件同步，旁白只作避让依据，不重复抄录。逐镜遵守各自的留白和配乐限制。"
+          + "声效与实际事件同步，旁白只作避让依据，不重复抄录。保留原标注的秒数，分别写清前景与画外声源，"
+          + "不得把邻镜声效重复添加到当前镜头。逐镜遵守各自的留白和配乐限制。"
           + "\n每项只有 shotId、backgroundSound、backgroundSoundString 三个同级字段。"
           + "在 backgroundSound 中填写环境、简短描述、强度、空间层次和频段。"
           + "在其外用一个完整短句写 backgroundSoundString，点明声源和声画关系。各项独立成行。"
