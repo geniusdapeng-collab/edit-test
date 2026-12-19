@@ -29,8 +29,8 @@ const has = (s) => scripts.includes(s);
 const basePkgs = ls("packages/base", (d) => !d.includes(".") && d !== "node_modules");
 const bundles = ls("bundles", (d) => !d.includes("."));
 const skills = ls("skills/official", (d) => !d.includes("."));
-const demoPages = ls("docs/demo", (f) => f.endsWith(".html") && !["index.html", "shell.html"].includes(f));
-const shots = ls("docs/demo/preview-shots", (f) => f.endsWith(".png"));
+const demoPages = [];
+const shots = [];
 // 按 manifest 统计所有包的声明；默认包由 product.manifest.json 指定。
 const productManifest = existsSync(join(ROOT, "product.manifest.json")) ? J("product.manifest.json") : {};
 const defaultBundle = bundles.includes(productManifest.defaultBundle) ? productManifest.defaultBundle : null;
@@ -59,15 +59,6 @@ const evidenceNotice = "本导览检查 manifest、脚本和文件入口。目�
 // ---------- 能力分组（按事实探测，出现的才列出） ----------
 const groups = [];
 
-groups.push({
-  icon: "🖥", title: "三端应用入口",
-  items: [
-    existsSync(join(ROOT, "apps/web/package.json")) && { name: "PC 工作台", how: "隔离演示启动后：http://localhost:3000", desc: "任务、岗位、报告、行业入口；可见内容受权限和活动行业包影响" },
-    existsSync(join(ROOT, "apps/webb/package.json")) && { name: "员工移动工作台", how: "隔离演示启动后：http://localhost:3001", desc: "React 员工移动应用；与 docs/demo 的历史静态原型分开看" },
-    existsSync(join(ROOT, "apps/webc/package.json")) && { name: "客户 H5 服务前台", how: "隔离演示启动后：http://localhost:3002", desc: "对话/服务/工单/消息/我的；preview 脚本使用酒店服务夹具" },
-  ].filter(Boolean),
-});
-
 if (bundles.length) groups.push({
   icon: "📦", title: "行业包声明资产",
   items: bundleDeclarations.map((b) => ({
@@ -75,28 +66,6 @@ if (bundles.length) groups.push({
     how: `[manifest](../${b.sourcePath})`,
     desc: `${b.presets} 条岗位定义 / ${b.skills} 项技能路径 / ${b.pipelines} 条管线；版本 ${b.version}，状态 ${b.status}；不等于已接通功能数`,
   })),
-});
-
-// 数字员工与数字人（事实探测：页面/组件/资产/语音引擎存在才列出）
-const digitalWorkforce = [
-  existsSync(join(ROOT, "apps/web/src/pages/p8/P8.tsx")) && {
-    name: "数字员工中心（`/agents`）",
-    how: "按 README 准备隔离环境后：`LLM_PROVIDER=mock pnpm preview:all` → http://localhost:3000/agents",
-    desc: `岗位档案 / 技能与围栏绑定 / 任务派遣${defaultDeclaration ? `；默认包声明 ${defaultDeclaration.presets} 个岗位` : ""}，不是在线员工数`,
-  },
-  existsSync(join(ROOT, "apps/web/src/components/loommate/LoomMate.tsx")) && {
-    name: "织伴数字人组件",
-    how: "查看组件与语音配置",
-    desc: "形象、语音与动作交互组件；需要对应资源与配置，不承诺每个部署均启用",
-  },
-  existsSync(join(ROOT, "apps/web/src/voice/VoiceEngine.ts")) && {
-    name: "语音与口型引擎",
-    how: "docs/voice-and-avatar-delivery-contract.md",
-    desc: "语音播放、音色与口型相关实现；真实 TTS 需要服务或本地引擎",
-  },
-].filter(Boolean);
-if (digitalWorkforce.length) groups.push({
-  icon: "🧑‍💼", title: "岗位与交互入口", items: digitalWorkforce,
 });
 
 if (basePkgs.includes("computer-use")) groups.push({
@@ -132,13 +101,13 @@ if (engine.length) groups.push({
 if (existsSync(join(ROOT, "apps/server/src/video/router.ts"))) groups.push({
   icon: "🎬", title: "内容生产专用入口",
   items: [
-    { name: "视频工位", how: "PC /ai-video/assets?tab=studio", desc: "预生产、渲染与后期分阶段启动；真实模型、供应商和媒体依赖需配置", sourcePaths: ["apps/server/src/video/router.ts", "apps/server/src/video/studio-worker.ts"] },
+    { name: "视频工位", how: "服务端 `video.studio.start/status`；也可用 `scripts/tools/codex-video-workflow.mjs`", desc: "预生产、渲染与后期分阶段启动；真实模型、供应商和媒体依赖需配置", sourcePaths: ["apps/server/src/video/router.ts", "apps/server/src/video/studio-worker.ts"] },
     { name: "营销片前期接续", how: "[原工作单与断点](service-film.md#在原轮次定位失败步骤)",
       desc: "核验同轮签收和原件。单人实名出镜仅限 G4 已签收且 G5、G6 尚待审核。无人片支持复核终审后的旧版报告标题异常。",
       sourcePaths: ["docs/service-film.md", "scripts/tools/codex-video-workflow.mjs", "apps/server/src/video/g3-resume-runner.ts",
         "apps/server/src/video/marketing-portrait-resume.ts", "packages/video-studio/src/marketing-report-interruption.ts"] },
-    { name: "媒资与交付", how: "媒资：/ai-video/media；交付：/ai-video/assets?tab=delivery", desc: "媒资检索、商品档案、合集、成片和交付记录；需要数据库与媒体文件", sourcePaths: ["apps/server/src/video/media/index.ts", "apps/web/src/extensions/ai-video/pages/AssetsOrStudio.tsx", "apps/web/src/extensions/ai-video/routes.tsx"] },
-    { name: "白板与口播解释片", how: "CLI / 服务端接口", desc: "白板和口播制作链已提供代码入口；当前没有独立 React 编辑页，需要对应引擎与后期工具", sourcePaths: ["apps/server/src/video/whiteboard/router.ts", "apps/server/src/video/explainer/router.ts"] },
+    { name: "媒资与交付", how: "服务端媒资与交付接口", desc: "媒资检索、商品档案、合集、成片和交付记录；需要数据库与媒体文件", sourcePaths: ["apps/server/src/video/media/index.ts", "apps/server/src/video/router.ts"] },
+    { name: "白板与口播解释片", how: "CLI / 服务端接口", desc: "白板和口播制作链已提供代码入口；需要对应引擎与后期工具", sourcePaths: ["apps/server/src/video/whiteboard/router.ts", "apps/server/src/video/explainer/router.ts"] },
   ],
 });
 
@@ -164,9 +133,7 @@ const assets = [
 groups.push({ icon: "📚", title: "演示与说明资产", items: assets });
 
 const sourceSets = {
-  "三端应用入口": ["product.manifest.json", "apps/web/src/App.tsx", "apps/webb/src/App.tsx", "apps/webc/src/App.tsx"],
   "行业包声明资产": bundleDeclarations.map((b) => b.sourcePath),
-  "岗位与交互入口": ["apps/web/src/pages/p8/P8.tsx", "apps/web/src/components/loommate/LoomMate.tsx", "apps/web/src/voice/VoiceEngine.ts"],
   "电脑操作接口": ["packages/base/computer-use/driver.ts", "docs/computer-use-production.md"],
   "共享基础模块（目录存在性）": ["packages/base", "packages/runtime/src"],
   "内容生产专用入口": ["apps/server/src/video"],
@@ -207,13 +174,7 @@ const md = `# ${productManifest.displayName || repoName} · 代码与能力入�
 
 ## 从哪里开始
 
-先读 [README](../README.md) 的功能状态、依赖和快速开始。准备 Node ${pkg.engines.node}、${pkg.packageManager} 与隔离 PostgreSQL 后，按 README 运行模拟体验。\`preview:all\` 会迁移、灌种子并处理占用端口，不应指向现有生产库；模型模拟需显式设置，视频、语音、发布与消息渠道另需真实依赖。
-
-| 端 | 地址 | 看什么 |
-|---|---|---|
-| PC 工作台 | http://localhost:3000 | 任务、岗位、报告、组合看板与视频入口 |
-| 员工移动工作台 | http://localhost:3001 | React 员工移动应用，与静态原型分开 |
-| 客户 H5 服务前台 | http://localhost:3002 | preview 默认使用酒店夹具；增长前台需按 README 单独配置 |
+本仓已移除客户端应用，只保留服务端、CLI/MCP 与正式视频制作管线。准备 Node ${pkg.engines.node}、${pkg.packageManager} 与隔离 PostgreSQL 后，按 README 运行服务端：\`pnpm -C apps/server start\`（或 \`pnpm dev\`）。Codex 等调用方通过服务端 tRPC/CLI 接入；模型模拟需显式设置，视频、语音与消息渠道另需真实依赖。
 
 ## 行业包声明数量
 
@@ -228,7 +189,7 @@ ${groups.map((g) => `### ${g.icon} ${g.title}\n\n来源：${sourceLinks(g.source
 ## 🧭 下一步
 
 - 开始开发先读 [AGENTS.md](../AGENTS.md)、[本仓规则](../AGENTS.repo.md) 与 [开发协议](DEVELOPMENT-PROTOCOL.md)。
-- 能力入口变化后运行 \`pnpm capabilities\` 和 \`pnpm capabilities:check\`；UI 改动还需按 [设计规范](design-system.md) 实际打开页面核对。
+- 能力入口变化后运行 \`pnpm capabilities\` 和 \`pnpm capabilities:check\`。本仓只保留服务端相关入口。
 - 发布前按 [发布清单](release-checklist.md) 执行 \`pnpm release:gate\`，真实平台接入另做场景验收；本目录不替代门禁结果。
 `;
 

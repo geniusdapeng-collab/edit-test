@@ -1,19 +1,13 @@
 # WorkLoom 视频AI剪辑系统（实验车道） · 代码与能力入口导览
 
 > 企业获客与内容运营工作系统：工作台、行业包声明、内容生产工位与共享治理组件。
-> 本文件由 [generate-capabilities.mjs](../scripts/generate-capabilities.mjs) 自动生成（2026-12-18）。请修改生成器或事实输入后重新生成，不手改本文件。
+> 本文件由 [generate-capabilities.mjs](../scripts/generate-capabilities.mjs) 自动生成（2026-12-19）。请修改生成器或事实输入后重新生成，不手改本文件。
 > 本导览检查 manifest、脚本和文件入口。目录可发现、实际可调用、结果已验证分别记录；缺少同提交独立运行证据时后两项为未验证。岗位、技能与管线数是声明资产数，不是生产实测通过数。
 > 产品身份：`workloom-ai-video-edit`；默认包：`geo-growth`；仓库：[workloom-ai/WorkLoom-video-edit](https://cnb.cool/workloom-ai/WorkLoom-video-edit)。
 
 ## 从哪里开始
 
-先读 [README](../README.md) 的功能状态、依赖和快速开始。准备 Node >=24.0.0、pnpm@10.14.0 与隔离 PostgreSQL 后，按 README 运行模拟体验。`preview:all` 会迁移、灌种子并处理占用端口，不应指向现有生产库；模型模拟需显式设置，视频、语音、发布与消息渠道另需真实依赖。
-
-| 端 | 地址 | 看什么 |
-|---|---|---|
-| PC 工作台 | http://localhost:3000 | 任务、岗位、报告、组合看板与视频入口 |
-| 员工移动工作台 | http://localhost:3001 | React 员工移动应用，与静态原型分开 |
-| 客户 H5 服务前台 | http://localhost:3002 | preview 默认使用酒店夹具；增长前台需按 README 单独配置 |
+本仓已移除客户端应用，只保留服务端、CLI/MCP 与正式视频制作管线。准备 Node >=24.0.0、pnpm@10.14.0 与隔离 PostgreSQL 后，按 README 运行服务端：`pnpm -C apps/server start`（或 `pnpm dev`）。Codex 等调用方通过服务端 tRPC/CLI 接入；模型模拟需显式设置，视频、语音与消息渠道另需真实依赖。
 
 ## 行业包声明数量
 
@@ -27,17 +21,7 @@
 
 岗位文件的 `preset_key` 去重得到 **97 个不同标识**；这是本仓声明去重计数，实际依赖装配和同名权威归属以主包 `composition.presetOwners` 与 [装配器](../packages/base/bundles/assembly.ts) 为准。
 
-## 代码与资产入口（44 项）
-
-### 🖥 三端应用入口
-
-来源：[product.manifest.json](../product.manifest.json) · [apps/web/src/App.tsx](../apps/web/src/App.tsx) · [apps/webb/src/App.tsx](../apps/webb/src/App.tsx) · [apps/webc/src/App.tsx](../apps/webc/src/App.tsx)。
-
-| 入口 | 用途与边界 | 查阅或运行 | 可发现 | 可调用 | 结果已验证 / 环境 |
-|---|---|---|---|---|---|
-| **PC 工作台** | 任务、岗位、报告、行业入口；可见内容受权限和活动行业包影响 | 隔离演示启动后：http://localhost:3000 | 是 | 未验证 | 未验证 |
-| **员工移动工作台** | React 员工移动应用；与 docs/demo 的历史静态原型分开看 | 隔离演示启动后：http://localhost:3001 | 是 | 未验证 | 未验证 |
-| **客户 H5 服务前台** | 对话/服务/工单/消息/我的；preview 脚本使用酒店服务夹具 | 隔离演示启动后：http://localhost:3002 | 是 | 未验证 | 未验证 |
+## 代码与资产入口（36 项）
 
 ### 📦 行业包声明资产
 
@@ -49,16 +33,6 @@
 | **bundles/geo-growth/** | 27 条岗位定义 / 29 项技能路径 / 4 条管线；版本 1.0.0，状态 candidate；不等于已接通功能数 | [manifest](../bundles/geo-growth/bundle.json) | 是 | 未验证 | 未验证 |
 | **bundles/hotel/** | 16 条岗位定义 / 30 项技能路径 / 1 条管线；版本 3.4.0，状态 candidate；不等于已接通功能数 | [manifest](../bundles/hotel/bundle.json) | 是 | 未验证 | 未验证 |
 | **bundles/video-edit/** | 15 条岗位定义 / 13 项技能路径 / 2 条管线；版本 0.3.0，状态 candidate；不等于已接通功能数 | [manifest](../bundles/video-edit/bundle.json) | 是 | 未验证 | 未验证 |
-
-### 🧑‍💼 岗位与交互入口
-
-来源：[apps/web/src/pages/p8/P8.tsx](../apps/web/src/pages/p8/P8.tsx) · [apps/web/src/components/loommate/LoomMate.tsx](../apps/web/src/components/loommate/LoomMate.tsx) · [apps/web/src/voice/VoiceEngine.ts](../apps/web/src/voice/VoiceEngine.ts)。
-
-| 入口 | 用途与边界 | 查阅或运行 | 可发现 | 可调用 | 结果已验证 / 环境 |
-|---|---|---|---|---|---|
-| **数字员工中心（`/agents`）** | 岗位档案 / 技能与围栏绑定 / 任务派遣；默认包声明 27 个岗位，不是在线员工数 | 按 README 准备隔离环境后：`LLM_PROVIDER=mock pnpm preview:all` → http://localhost:3000/agents | 是 | 未验证 | 未验证 |
-| **织伴数字人组件** | 形象、语音与动作交互组件；需要对应资源与配置，不承诺每个部署均启用 | 查看组件与语音配置 | 是 | 未验证 | 未验证 |
-| **语音与口型引擎** | 语音播放、音色与口型相关实现；真实 TTS 需要服务或本地引擎 | docs/voice-and-avatar-delivery-contract.md | 是 | 未验证 | 未验证 |
 
 ### 🖐 电脑操作接口
 
@@ -97,10 +71,10 @@
 
 | 入口 | 用途与边界 | 查阅或运行 | 可发现 | 可调用 | 结果已验证 / 环境 |
 |---|---|---|---|---|---|
-| **视频工位** | 预生产、渲染与后期分阶段启动；真实模型、供应商和媒体依赖需配置 | PC /ai-video/assets?tab=studio | 是 | 未验证 | 未验证 |
+| **视频工位** | 预生产、渲染与后期分阶段启动；真实模型、供应商和媒体依赖需配置 | 服务端 `video.studio.start/status`；也可用 `scripts/tools/codex-video-workflow.mjs` | 是 | 未验证 | 未验证 |
 | **营销片前期接续** | 核验同轮签收和原件。单人实名出镜仅限 G4 已签收且 G5、G6 尚待审核。无人片支持复核终审后的旧版报告标题异常。 | [原工作单与断点](service-film.md#在原轮次定位失败步骤) | 是 | 未验证 | 未验证 |
-| **媒资与交付** | 媒资检索、商品档案、合集、成片和交付记录；需要数据库与媒体文件 | 媒资：/ai-video/media；交付：/ai-video/assets?tab=delivery | 是 | 未验证 | 未验证 |
-| **白板与口播解释片** | 白板和口播制作链已提供代码入口；当前没有独立 React 编辑页，需要对应引擎与后期工具 | CLI / 服务端接口 | 是 | 未验证 | 未验证 |
+| **媒资与交付** | 媒资检索、商品档案、合集、成片和交付记录；需要数据库与媒体文件 | 服务端媒资与交付接口 | 是 | 未验证 | 未验证 |
+| **白板与口播解释片** | 白板和口播制作链已提供代码入口；需要对应引擎与后期工具 | CLI / 服务端接口 | 是 | 未验证 | 未验证 |
 
 ### ✅ 验证与维护命令
 
@@ -123,8 +97,6 @@
 
 | 入口 | 用途与边界 | 查阅或运行 | 可发现 | 可调用 | 结果已验证 / 环境 |
 |---|---|---|---|---|---|
-| **静态演示原型 ×12** | 按 HTML 文件枚举；历史原型不作为当前 React 页面证明 | docs/demo/index.html | 是 | 未验证 | 未验证 |
-| **官网静态页面** | 网站素材；文字和截图需按当前代码复核 | apps/site/index.html | 是 | 未验证 | 未验证 |
 | **official 技能目录 ×9** | 按目录枚举；与 Bundle 技能声明计数不同，也不等于真实执行器数量 | skills/official/ | 是 | 未验证 | 未验证 |
 | **历史能力导览 PPT** | 历史参考资产；其中旧文案和截图需要独立更新，不作为当前实现证明 | docs/capability-tour.pptx | 是 | 未验证 | 未验证 |
 | **模拟数据说明** | 种子、模拟提供器与演示身份；真实数据和生产模式单独配置 | mock/README.md | 是 | 未验证 | 未验证 |
@@ -132,5 +104,5 @@
 ## 🧭 下一步
 
 - 开始开发先读 [AGENTS.md](../AGENTS.md)、[本仓规则](../AGENTS.repo.md) 与 [开发协议](DEVELOPMENT-PROTOCOL.md)。
-- 能力入口变化后运行 `pnpm capabilities` 和 `pnpm capabilities:check`；UI 改动还需按 [设计规范](design-system.md) 实际打开页面核对。
+- 能力入口变化后运行 `pnpm capabilities` 和 `pnpm capabilities:check`。本仓只保留服务端相关入口。
 - 发布前按 [发布清单](release-checklist.md) 执行 `pnpm release:gate`，真实平台接入另做场景验收；本目录不替代门禁结果。

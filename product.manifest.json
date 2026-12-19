@@ -11,24 +11,6 @@
   "release": {
     "appId": "com.geniusdapeng.workloomvideoedit",
     "channel": "stable",
-    "artifactPrefix": "WorkLoom 视频AI剪辑系统",
-    "website": "apps/site"
-  },
-  "desktop": {
-    "portOffset": 430
-  },
-  "clients": {
-    "bPc": {
-      "enabled": true,
-      "entry": "apps/web"
-    },
-    "bMobile": {
-      "enabled": true,
-      "entry": "apps/webb"
-    },
-    "cMobile": {
-      "enabled": true,
-      "entry": "apps/webc"
-    }
+    "artifactPrefix": "WorkLoom 视频AI剪辑系统"
   }
 }

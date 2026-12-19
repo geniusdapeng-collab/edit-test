@@ -78,42 +78,15 @@ const envLabel = LLM_PROVIDER === "mock" ? "沙箱环境（内置 AI 模型驱�
 console.log(`\n════════ WorkLoom 发布前核心链路校验门禁 ════════`);
 console.log(`环境适配：${envLabel} ｜ 目标：${BASE}\n`);
 
-// 三端导航、布局、状态与客户端 API 接线属于基座发布物，不得只发布 UI 包后
-// 让行业仓人工复制。这里在业务链路前验证双制品同版和唯一分发通道。
-await check("G-B0", "三端客户端同版分发契约", async () => {
+// 客户端应用已从本仓移除，服务端发布前只核对产品身份。
+await check("G-B0", "服务端产品身份", async () => {
   const productPath = [REPO_ROOT, dirname(REPO_ROOT), dirname(dirname(REPO_ROOT))]
     .map((directory) => join(directory, "product.manifest.json"))
     .find((path) => existsSync(path));
   assert(productPath, "缺少受保护产品身份 product.manifest.json");
   const product = JSON.parse(readFileSync(productPath, "utf8"));
-  if (product.role === "base") {
-    const capabilities = JSON.parse(readFileSync(join(REPO_ROOT, "sync/base-capabilities.json"), "utf8"));
-    const uiPackage = JSON.parse(readFileSync(join(REPO_ROOT, "packages/ui/package.json"), "utf8"));
-    const scope = JSON.parse(readFileSync(join(REPO_ROOT, "sync/base-scope.json"), "utf8"));
-    const foundation = capabilities.clientFoundation;
-    assert(capabilities.releasePolicy === "base-first-stable-only", "基座发布策略不是 base-first-stable-only");
-    assert(foundation?.distribution === "stable-tag-upgrade-pr", "三端客户端基座未登记稳定标签 PR 分发");
-    assert(foundation?.candidateVersion === uiPackage.version, "客户端基座候选版与 @workloom/ui 不同版");
-    assert(foundation?.latestStableVersion === capabilities.ui?.latestStableVersion, "客户端基座与 @workloom/ui 稳定版错位");
-    for (const root of ["apps/web", "apps/webb", "apps/webc"]) {
-      assert(foundation.managedRoots?.includes(root), `客户端基座缺少 ${root}`);
-      assert(scope.exclude?.includes(`${root}/**`), `${root} 未排除普通 base-sync，存在双通道覆盖`);
-    }
-    for (const path of ["sync/client-foundation.mjs", ...foundation.requiredEntries]) {
-      assert(existsSync(join(REPO_ROOT, path)), `基座发布物缺少 ${path}`);
-    }
-    const taggedVersion = (process.env.GITHUB_REF_NAME ?? "").match(/^ui-v(.+)$/)?.[1];
-    if (taggedVersion) {
-      assert(foundation.latestStableVersion === taggedVersion, `标签 ${taggedVersion} 与客户端稳定版 ${foundation.latestStableVersion ?? "未登记"} 不一致`);
-    }
-    return `PC/B移动/C移动候选版 ${foundation.candidateVersion} · 稳定版 ${foundation.latestStableVersion ?? "尚未发布"}`;
-  }
-  const clientState = JSON.parse(readFileSync(join(REPO_ROOT, ".workloom-client-foundation.json"), "utf8"));
-  const uiState = JSON.parse(readFileSync(join(REPO_ROOT, ".workloom-ui.json"), "utf8"));
-  assert(clientState.updatePolicy === "upgrade-pr-only", "行业产品客户端基座更新策略无效");
-  assert(clientState.version === uiState.version, "行业产品客户端基座与共享 UI 不同版");
-  assert(existsSync(join(REPO_ROOT, "scripts/verify-client-foundation-consumer.mjs")), "缺少三端客户端基座消费门禁");
-  return `行业产品 ${product.productId} · 三端稳定版 ${clientState.version}`;
+  assert(product.productId === "workloom-ai-video-edit", `服务端产品身份不符：${product.productId}`);
+  return `服务端产品 ${product.productId}`;
 });
 
 // 宪章从旧的固定业务字段升级为 Bundle 命名的 ranges/caps 后，基座不得

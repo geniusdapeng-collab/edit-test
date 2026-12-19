@@ -2689,7 +2689,7 @@ p("套件数据自我隔离：他工作区视角查不到套件事件", async ()
 });
 
 p("前后端契约对账：web 全部 trpc 调用点均有后端挂载", async () => {
-  const { readFileSync, readdirSync, statSync } = await import("node:fs");
+  const { existsSync, readFileSync, readdirSync, statSync } = await import("node:fs");
   const { join } = await import("node:path");
   const root = new URL("../", import.meta.url).pathname; // 仓库根（scripts/ 的上一级）
   const walk = (dir: string): string[] =>
@@ -2698,9 +2698,12 @@ p("前后端契约对账：web 全部 trpc 调用点均有后端挂载", async (
       return statSync(fp).isDirectory() ? walk(fp) : (fp.endsWith(".tsx") || fp.endsWith(".ts") ? [fp] : []);
     });
   const calls = new Set<string>();
-  for (const f of walk(join(root, "apps/web/src"))) {
-    for (const m of readFileSync(f, "utf-8").matchAll(/trpc\.([a-zA-Z]+)\.([a-zA-Z]+)/g)) {
-      calls.add(`${m[1]}.${m[2]}`);
+  const clientRoot = join(root, "apps/web/src");
+  if (existsSync(clientRoot)) {
+    for (const f of walk(clientRoot)) {
+      for (const m of readFileSync(f, "utf-8").matchAll(/trpc\.([a-zA-Z]+)\.([a-zA-Z]+)/g)) {
+        calls.add(`${m[1]}.${m[2]}`);
+      }
     }
   }
   /**

@@ -64,8 +64,8 @@ function deps(input: {
   };
 }
 
-describe("三端访问权威", () => {
-  it("客户端消费的动作键全部来自公共注册表且每个基座键至少有一个合法角色可获得", () => {
+describe("访问权威", () => {
+  it("动作键来自公共注册表且每个基座键至少有一个合法角色可获得", () => {
     expect(BASE_ACTION_PERMISSIONS).toEqual(BASE_CLIENT_ACTION_PERMISSIONS);
 
     const obtainable = new Set<string>();
@@ -75,20 +75,6 @@ describe("三端访问权威", () => {
     }
     expect([...BASE_CLIENT_ACTION_PERMISSIONS].filter((permission) => !obtainable.has(permission))).toEqual([]);
 
-    const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
-    const consumed = new Set<string>();
-    for (const clientRoot of [`${repoRoot}apps/web/src`, `${repoRoot}apps/webb/src`]) {
-      for (const file of sourceFiles(clientRoot)) {
-        const source = readFileSync(file, "utf8");
-        const matcher = /(?:canAction|actionPermissions\.has)\(\s*["']([^"']+)["']/g;
-        for (const match of source.matchAll(matcher)) {
-          if (match[1]) consumed.add(match[1]);
-        }
-      }
-    }
-    expect([...consumed].filter((permission) => !BASE_CLIENT_ACTION_PERMISSIONS.includes(
-      permission as (typeof BASE_CLIENT_ACTION_PERMISSIONS)[number],
-    ))).toEqual([]);
   });
 
   it("只读角色由服务端明确授予读权限且不授予任何动作", () => {

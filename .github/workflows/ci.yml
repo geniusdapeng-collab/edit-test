@@ -58,19 +58,8 @@ jobs:
       - name: 媒体工具（ffmpeg/ffprobe）
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: GitHub UI 制品校验与原锁安装
-        run: >-
-          node scripts/ci/install-private-ui.mjs
-          --repo .
-          --store-dir "$RUNNER_TEMP/workloom-ui-store"
-          --staging-root "$RUNNER_TEMP"
-          --archive "$RUNNER_TEMP/workloom-ui-original.tgz"
-          --report "$RUNNER_TEMP/workloom-ui-bootstrap.json"
-
-      - name: UI 下载与安装边界回归
-        env:
-          WORKLOOM_UI_TEST_ARCHIVE_PATH: ${{ runner.temp }}/workloom-ui-original.tgz
-        run: node --test --test-concurrency=1 scripts/ci/ui-auth-bootstrap.test.mjs scripts/ci/install-private-ui.test.mjs
+      - name: 安装服务端依赖（原锁）
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Codex 正式视频入口与接入指南回归
         run: node --import tsx --test scripts/tools/codex-video-workflow.test.mjs scripts/tools/lib/codex-video-film.test.mjs scripts/tools/lib/edit-service-session.test.mjs scripts/ai-video-workbench-guide.test.mjs
@@ -184,7 +173,6 @@ jobs:
           apps/server/src/video/approved-source-worker.test.ts
           apps/server/src/video/approved-source-marketing.test.ts
           apps/server/src/video/approved-source-currentness.test.ts
-          apps/web/src/extensions/ai-video/tests/prompt-repair.test.tsx
           apps/server/src/video/prompt-quality-gate.test.ts
           apps/server/src/video/g6-motion-obligations.test.ts
           apps/server/src/video/g6-rival-pass.test.ts
@@ -218,9 +206,6 @@ jobs:
 
       - name: 全场景套件（326 用例）
         run: pnpm suite
-
-      - name: web 构建
-        run: pnpm -C apps/web build
 
       - name: dsh-gate E6（围栏瀑布 + 事件桥 + H-5 崩溃重放）
         run: bash scripts/dsh-gate.sh

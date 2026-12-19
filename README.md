@@ -1,6 +1,10 @@
 # Edit Test · 逐镜精控试验版
 
-这是独立的公开复验仓库。可先用五项简卡描述镜头，再逐项指定运镜、焦点、人物、动作、声音和切点。普通镜保留 25 项，独立片头支持 30 项。保存草稿不会启动制作。
+这是独立的公开复验仓库。
+
+> **2026-12-19 服务端-only 变更**：本 checkpoint 已移除 `apps/web`、`apps/webb`、`apps/webc`、`apps/desktop`、`apps/site` 客户端代码及桌面打包资产；只保留服务端、Codex/CLI/MCP 调用入口和正式视频制作管线。`pnpm dev` 只启动服务端。下文提及的 PC 页面、移动端、桌面、UI 目录均为迁移前历史说明，本 checkout 中已不存在。
+
+可先用五项简卡描述镜头，再逐项指定运镜、焦点、人物、动作、声音和切点。普通镜保留 25 项，独立片头支持 30 项。保存草稿不会启动制作。
 
 **[复验指南](docs/edit-test.md) · [山羊咬叶示例](docs/examples/edit-control-plan.json) · [工作台](docs/edit-test-workbench.md) · [离线配对](docs/edit-test-compare.md) · [验片](docs/edit-test-downstream.md)**
 
@@ -16,7 +20,7 @@
 
 | 你手上有什么 | Edit 怎样做 | 从哪里开始 |
 | --- | --- | --- |
-| **一个创意、商品资料或故事 Brief** | **生成 AI 视频。** 根据用途进入营销片或叙事片流程，把 Brief 转成脚本、分镜和逐镜制作要求。提交已审核镜头进行生成，再合成、后期和技术质检。 | PC 的[生成工作室](#快速开始)或[Agent 视频工作台](docs/ai-video-workbench-guide.md)。 |
+| **一个创意、商品资料或故事 Brief** | **生成 AI 视频。** 根据用途进入营销片或叙事片流程，把 Brief 转成脚本、分镜和逐镜制作要求。提交已审核镜头进行生成，再合成、后期和技术质检。 | [Agent 视频工作台](docs/ai-video-workbench-guide.md)。 |
 | **实拍、历史片段或已生成的视频素材** | **剪辑成片。** 按真实解码时间码分析素材和高光，把选段、节奏和字幕编成帧级时间轴。通过时间轴校验后，本地合成，按项目要求做调色、转场、配乐、封面和多版本交付。 | [素材剪辑生产线](#素材剪辑与真人口播精剪) · [剪辑工作手册](bundles/video-edit/README.md)。 |
 | **一段拍好的真人口播** | **口播精剪。** 对齐逐字稿，识别卡壳、死停和重复，保留有表达价值的停顿、笑声和自我纠正。句级留删回到帧级时间轴，字幕从原话生成，成片沿用剪辑后期。 | [口播精剪管线](docs/talking-head-pipeline.md) · [口播流程配置](bundles/video-edit/pipelines/edit-talk.yml)。 |
 | **一份解说稿，需要配音和图文动效** | **制作口播解说片。** 根据稿件制作分镜，配音并对齐字级时间，把文字和图形装进可渲染场景。渲染后核对成片文件与导出规格，再登记入库。 | [口播解说片](docs/talkcraft-explainer.md) · [白板视频工位](docs/whiteboard-engine.md)。 |
@@ -29,7 +33,7 @@
 - **营销片前期中断**时，先用[原工作单查断点](docs/service-film.md#在原轮次定位失败步骤)。单人实名出镜的 HappyWan 项目在制作规格已签收、定妆照尚未验收且提示词尚未送审时，可核验原授权后接着准备镜头。无人片若在终审通过后遇到旧版报告标题读取错误，服务核实原结果后可复用已审镜头，重做终审核验与交接。两种路径都沿用原轮次和费用记录。
 - **素材剪辑和口播精剪**可使用同一份通过校验的时间轴派生干净母版、字幕版和发布版。完整 1080P 剪辑预设可包含调色、配乐、字幕、封面和弹幕。具体风格、4K 以及交付清单见下方剪辑章节。 [交付与返修](docs/video-delivery-and-revision.md)
 - **脚本口播解说**可交付 MP4 和质检报告，服务端还可将成片写入媒资库。TalkCraft 引擎有单独的许可与安装要求。 [口播解说片部署与验收](docs/talkcraft-explainer.md)
-- **工作台**可以查看脚本、生成作业、交付版本和媒资，具体入口由启用的行业能力和当前权限决定。真实生成需要配置媒体引擎与账号，并满足本次素材授权和预算。 [当前视频页面路由](apps/web/src/extensions/ai-video/routes.tsx)
+- **工作台**可以查看脚本、生成作业、交付版本和媒资，具体入口由启用的行业能力和当前权限决定。真实生成需要配置媒体引擎与账号，并满足本次素材授权和预算。 服务端入口见 [video router](apps/server/src/video/router.ts)
 
 ## 制作流程
 
@@ -166,7 +170,7 @@ Edit 的产品标识是 `workloom-ai-video-edit`，角色为 `industry`，默认
 | 客户 H5 前台 | 对话、服务、工单、消息、我的；[服务网关](apps/server/src/service/) | 工单有持久化链路；当前通知存在 mock/pending 路径。增长包关闭身份绑定，不能当完整会员/订单系统 |
 | 模型、账号与治理 | 模型路由、会话、角色权限、围栏、审批后端、事件账本和组织记忆 | 真实短信/微信账号通道未全部接入；模型目录存在不代表供应商就绪。费用累计、取消与失败恢复需按实际调用链验收 |
 
-**当前 PC 通用审批、服务前台、成员管理、伙伴授权和个人账号管理入口已移除。** 底层 API 和业务专用关卡可以继续存在，但旧 `/approvals`、`/service` 等截图不再代表当前产品入口。具体路由与权限以 [App.tsx](apps/web/src/App.tsx)、[NavigationAccess.tsx](apps/web/src/shell/NavigationAccess.tsx) 和 [视频行业路由](apps/web/src/extensions/ai-video/routes.tsx) 为准。
+**客户端应用已移除。** 本 checkout 不提供 PC、移动端或桌面 UI；服务端 API、CLI 与 MCP 入口继续保留。
 
 ## 系统架构与关键调用链
 
@@ -219,20 +223,18 @@ NATS/Redis 的事件总线库可在源码中找到，但当前主业务入口未
 同名岗位由主包 `composition.presetOwners` 裁决：`ads-optimizer`、`publish-operator`、`review-analyst` 归 `geo-growth`，`company-ceo` 归 `hotel`。下方数量从 manifest 和岗位标识自动派生，避免手工维护另一套总数。当前三包均为 `candidate`；稳定包签名校验能力的存在不能变成“这些候选包已经完成生产验收”的结论。
 
 <!-- CAPABILITIES:BEGIN -->
-<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-18），请勿手改；重跑 pnpm capabilities 更新 -->
+<!-- 本区块由 scripts/generate-capabilities.mjs 自动生成（2026-12-19），请勿手改；重跑 pnpm capabilities 更新 -->
 
 ## 代码与资产速览（自动生成）
 
 本导览检查 manifest、脚本和文件入口。目录可发现、实际可调用、结果已验证分别记录；缺少同提交独立运行证据时后两项为未验证。岗位、技能与管线数是声明资产数，不是生产实测通过数。
 
-- 🖥 **三端应用入口**：PC 工作台 · 员工移动工作台 · 客户 H5 服务前台
 - 📦 **行业包声明资产**：bundles/ai-video/ · bundles/geo-growth/ · bundles/hotel/ · bundles/video-edit/
-- 🧑‍💼 **岗位与交互入口**：数字员工中心（`/agents`） · 织伴数字人组件 · 语音与口型引擎
 - 🖐 **电脑操作接口**：浏览器与桌面驱动接口 · HTTP / MCP 工位入口
 - ⚙ **共享基础模块（目录存在性）**：围栏判定 · 技能分发组件 · 任务编排基础组件 · 夜班状态与调度 · 模型路由与用量记录 · 发布适配层（默认演练） 等 15 项
 - 🎬 **内容生产专用入口**：视频工位 · 营销片前期接续 · 媒资与交付 · 白板与口播解释片
 - ✅ **验证与维护命令**：环境安装脚本 · 主测试套件 · GEO 域套件 · 酒店域套件 · 发布门禁 · 五元事件验链 等 8 项
-- 📚 **演示与说明资产**：静态演示原型 ×12 · 官网静态页面 · official 技能目录 ×9 · 历史能力导览 PPT · 模拟数据说明
+- 📚 **演示与说明资产**：official 技能目录 ×9 · 历史能力导览 PPT · 模拟数据说明
 
 本仓 manifest 共声明 **101 条岗位定义、109 项技能路径、13 条管线**；岗位按 `preset_key` 去重为 **97 个不同标识**。实际组合以主包与装配器为准。
 
@@ -295,7 +297,6 @@ LLM_PROVIDER=mock pnpm preview:all
 | 入口 | 默认地址 | 说明 |
 |---|---|---|
 | PC 工作台 | http://localhost:3000 | 默认产品工作区 `geo-growth`，演示成员 `MEM-G01`；已有会话和权限会影响显示 |
-| 员工移动端 | http://localhost:3001 | `apps/webb` 的 React 应用，并非 `docs/demo` 静态原型 |
 | 客户 H5 | http://localhost:3002 | 该预览脚本固定到 `ws-yunqi` 酒店服务夹具，不能当作 GEO 客户前台演示 |
 | 服务端 | http://localhost:8787/health | 进程探活；仍需页面、数据库和具体场景检查 |
 
@@ -314,7 +315,7 @@ pnpm db:seed:acq
 LLM_PROVIDER=mock pnpm dev
 ```
 
-`pnpm dev` 默认 server 为 8787、PC 为 5173。另开终端运行 `pnpm -C apps/webb dev` 或 `pnpm -C apps/webc dev`，默认端口分别是 5175、5176。源码桌面入口 `pnpm app` 还需要 Electron，默认使用 server 8787、PC preview 4173；`app:dev` 使用 PC 5173。manifest 的桌面 `portOffset` 不被所有源码启动脚本共同采用，不应把其计算值套到这里。
+`pnpm dev` 只启动 server（默认 8787）。客户端应用已移除。
 
 **增长客户前台：**需要观察 `geo-growth` 的 C 端配置时，先完成上述种子初始化，单独启动服务与 C 端，不使用会覆盖工作区的 `preview:all`：
 

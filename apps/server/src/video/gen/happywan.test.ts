@@ -93,7 +93,7 @@ describe("HappyWan explicit text generation", () => {
 
 describe("HappyWan G6-bound reference image transport", () => {
   const images = ["bridge", "fleet", "nebula", "squad"].map(scene =>
-    readFileSync(new URL(`../../../../site/assets/scene-${scene}.jpg`, import.meta.url)));
+    readFileSync(new URL(`./fixtures/scene-${scene}.jpg`, import.meta.url)));
   const urls = images.map(bytes => "data:image/jpeg;base64," + bytes.toString("base64"));
   const expected = images.map(image => ({ role: "reference_image", mediaType: "image/jpeg",
     bytes: image.length, sha256: renderSha256(image) }));
