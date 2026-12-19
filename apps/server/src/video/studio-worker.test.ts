@@ -1146,11 +1146,18 @@ describe("预生产原始结果与诚实终态", () => {
     doubles.runPreproduction.mockImplementation(async () => ({ ...success(), stages: { ...success().stages,
       portraitStudio: { status: "completed", completedPortraits: 0, pendingPortraits: 4, characters: 1, products: 0 },
       scriptEngine: { report: { characters_count: 1 } } } }));
-    const { entry } = await runToTerminal(false);
+    const { entry, projectId } = await runToTerminal(false);
     expect(entry.status).toBe("failed");
     expect(entry.error).toMatch(/portrait-evidence-failed|定妆照未完整生成/);
     /** T-2026-1001-0007：G5 不再走 AI 监制自动裁决，也不自动重出 */
     expect(doubles.review.mock.calls.some(([options]) => options.context.gate === "G5_PORTRAIT")).toBe(false);
+    const output = await archiveOutput(projectId, 1);
+    const state = output.g5ResumeState as Record<string, any>;
+    expect(state).toMatchObject({ schemaVersion: "workloom.g5-portrait-resume-state/v1",
+      projectId, attempt: 1, gate: "G5_PORTRAIT" });
+    expect(state.shots).toHaveLength(1);
+    expect(state.stages.portraitStudio).toMatchObject({ status: "completed", completedPortraits: 0 });
+    expect(state.g5ResumeState === undefined).toBe(true);
   });
 
 });
