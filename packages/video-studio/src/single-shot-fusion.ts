@@ -288,8 +288,12 @@ async function portraitFill(send: (text: string, shape: Row, opts: Row) => Promi
     if (!nativeProductionResponseCurrent(response) || !row(response) || response.success !== true
       || !row(response.data) || response.data.shotId !== shotId || Object.keys(response.data).length !== 2
       || !row(response.data.fields)) throw new Error("FUSION_SINGLE_FILL_UNVERIFIED");
-    const values = response.data.fields;
-    if (Object.entries(values).some(([key, value]) => !scope.includes(key) || typeof value !== "string")) {
+    const source = response.data.fields;
+    // The fill consumer reads only the requested missing fields. A model that
+    // adds another harmless key must not poison the whole batch: project the
+    // response to the requested scope and validate exactly those values.
+    const values = Object.fromEntries(scope.map(key => [key, source[key]]));
+    if (scope.some(key => Object.hasOwn(source, key) && typeof source[key] !== "string")) {
       throw new Error("FUSION_SINGLE_FILL_SCOPE");
     }
     return { values, missing: scope.filter(key => short(key, values[key])) };
@@ -297,7 +301,7 @@ async function portraitFill(send: (text: string, shape: Row, opts: Row) => Promi
   const correct = productionCorrection(send, options);
   const result = await send(message(keys), { shotId, fields }, options);
   const first = check(result, keys);
-  if (!first.missing.length) return result;
+  if (!first.missing.length) return { ...result as Row, data: { shotId, fields: first.values } };
   if (first.missing.length > 3) throw new Error("FUSION_SINGLE_FILL_INCOMPLETE");
   const shape = { shotId, fields: Object.fromEntries(first.missing.map(key => [key, ""])) };
   const completion = await correct(result, message(first.missing) + "\n上次仅这些字段缺失或不足字数。只修正末尾模板列出的项。", shape);
