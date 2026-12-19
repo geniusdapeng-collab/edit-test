@@ -146,13 +146,24 @@ describe("motion v2 migrated into Edit Test", () => {
     const badTotal = { ...brief, duration: 31 };
     expect(() => applyNarrativeMotionV2(shots, { brief: badTotal, intent: String(brief.intent), assemble }))
       .toThrow(/MOTION_V2_TOTAL/);
-    const reordered = structuredClone(shots);
-    reordered[1]!.shotId = "X02";
-    expect(() => applyNarrativeMotionV2(reordered, { brief, intent: String(brief.intent), assemble }))
+    const missingId = structuredClone(shots);
+    delete missingId[1]!.shotId;
+    expect(() => applyNarrativeMotionV2(missingId, { brief, intent: String(brief.intent), assemble }))
       .toThrow(/MOTION_V2_SHOT_ID/);
     const old = { ...brief, motion: { version: 1 } };
     expect(() => applyNarrativeMotionV2(shots, { brief: old, intent: String(brief.intent), assemble }))
       .toThrow(/MOTION_INVALID/);
+  });
+
+  it("maps edit-test shot ids such as opening without changing the planner's S01 order", () => {
+    const shots = promptPackage();
+    const ids = ["opening", "scene-2", "scene-3", "scene-4", "ending"];
+    for (const [index, shot] of shots.entries()) shot.shotId = ids[index];
+    const applied = applyNarrativeMotionV2(shots, { brief: briefWithMotion(), intent: "冲进南昌的早晨", assemble });
+    expect(applied).not.toBeNull();
+    expect(applied!.policy.satisfied).toBe(true);
+    expect(applied!.shots.map(shot => shot.shotId)).toEqual(ids);
+    expect(assertCoolMotionV2(shots).satisfied).toBe(true);
   });
 
   it("does not use the four non-cool basic moves to fake the quota", () => {
