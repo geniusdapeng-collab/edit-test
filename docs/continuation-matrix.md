@@ -1,0 +1,48 @@
+# 全链路“从失败处接着修”设计矩阵
+
+2026-12-19。适用范围：营销片与通用 narrative 片；从前期 G2 到 G8，不把一次失败答成新的项目或新的前期。
+
+## 1. 统一对象和红线
+
+一次续接（continuation）只绑定一个失败来源：
+
+`projectId + pipelineKind + sourceRunId + sourceAttempt + sourceOutputSha256 + failedGate + gateEvidenceHash`
+
+以及该来源里已验证的通过门原件、当轮输入快照摘要和修复预算。`planDigest` 必须从**服务读回的原件**计算，调用方只提交 `planDigest / expectedLatestAttempt`，不能提交提示词、门结论、图片或伪造历史。
+
+- 只重跑 `failedGate` 及其下游。之前通过的门保留原件哈希，不重新签发。
+- 原件被替换、来源不属于当前租约、回执未知或发现先调用的产物已有变化：停止，不自动“重头来”。
+- 同一来源的修复认领必须唯一；重复请求回同一 `runId`（或明确的 `busy/stale`），不能因为重试新建第二轮。
+- 每个门把修复次数记在自己的决定/gate record 上。次数用尽后只能换来源或走新的用户指令，不重置计数。
+- 已通过门 ≠ 永久资格：下游只使用本次、同源、同哈希的证据。G8 仍是一次性审批与核销。
+
+## 2. 逐门设计
+
+| 门 | 已有机制 | 完整设计 | 当前实现状态（2026-12-19） |
+|---|---|---|---|
+| G1／Dossier | 营销片来源事实、原始资料有效期；不进入 `resumeGate` | 来源过期或造假不能靠续接修；必须换来源。通过后只读保存。 | 既有边界。不做“改写事实”的续接。 |
+| G2／主题 | 营销片 `g3-resume-runner` 支持 `resumeGate: G2_THEME`；narrative 尚无 | 无上游门可保留。失败时只重做主题，原始 intent、brief、人物授权不能动。narrative 需 gate checkpoint：保留 G1/来源不变，保存上一主题被拒的决策哈希。 | 营销：已有。narrative：待建（目前只能 `video.studio.resume restartPreproduction`，会重走全前期，不算已覆盖）。 |
+| G3／洞察 | 营销片 `resumeGate: G3_INSIGHT` | 保留 G2 通过证据；只重做 G3，不重发 G2。需要保存 G2 票、G3 退修诊断与过门原件摘要。 | 营销：已有。narrative：待建。 |
+| G4／PRD | 营销片 `resumeGate: G4_PRD`；已有营销 G4 原稿重审、固定需求合同 | 保留 G2/G3；只重写 G4。要核对逐场时长、画面、道具与已审 G2/G3 一致。 | 营销：已有。narrative：待建。 |
+| G5／定妆／肖像 | 营销已有 `archive-reuse-acceptance`；无 `resumeGate` | 只重验当前项目复制图与同一 manifest 字节，不重出图、不改换人。必须把“已验收图 = 当前复制的同一字节”作为证据；不一致就停止。 | 全类型：复用校验已有；G5 独立续接入口待建。 |
+| G6／提示词 | 逐镜语义质检：每镜内容定点修复 1 次、技术性重问 1 次；营销 `resumeGate: G6_PROMPT`；narrative 已有 `G6 checkpoint`→`continuePrompts` | 保留 G2–G4 和当轮 G6 checkpoint；不重写未失败字段。narrative 的 gate-ready 计划通过 **`video.studio.promptRepairPlan` → `repairPrompts`** 暴露（本轮新增）；调用方不能提交字段。 | 营销修复计划：已有。narrative：**本轮 PR #45 `13af49f6`** 接入同轮 G6 checkpoint；无 G6 退修回执的早期失败返回 `NARRATIVE_G6_CHECKPOINT_REQUIRED`。 |
+| G7／终审 | 营销 `resumeGate: G7_FINAL`；narrative 的 G6 续跑会继续审 G7 | 复用已通过的 G6 合同与已审包，只重做确定性的 G7 校验；**不重发 G6 语义评审**。G7 失败是最终资格失败，不换稿、不删门证据。 | 营销：已有。narrative：G6 首续之后可由 `reviewRecoveredPackage` 进入 G7，但 **G7 独立拒绝后的检查点入口尚未接上**，列为下一项。 |
+| G8／付费资格 | `qualification` + 一次性 G8 审批（人工/任务授权）；`recoverG8Qualification`；`production-review-reuse` 窄恢复 | G8 不重新做 G6/G7、不重做资格：缺审批就回 `G8_HUMAN_APPROVAL_REQUIRED`，批准后**同 qualification + 同 g8ApprovalId** 继续；已有 valid approval 不重复批。审批已过期只用默认关闭、逐字节可核的 review-reuse；未知/已核销不重投。 | 既有 `recoverG8Qualification` + 一次性核销可用。缺少一个显式的“G8 继续计划/入口”把状态、资格与重试条件集中表达 → 待建。 |
+| Film／后期 | 账本/轮询驱动；有原片、进度与恢复记录 | 以已接受媒体任务为来源续跑；不重排队已接受任务、不产生第二个文件。超时先对账，未知不重投。 | 既有轮询/账本路径；不属于前期门修复。 |
+
+## 3. 这轮已经真正生效的
+
+`video.studio.promptRepairCapability` 对 narrative 返回 supported；
+`video.studio.promptRepairPlan` 从**最新失败 **narrative preproduction** 读回 G2–G4 通过门、G6 退修证据和 `promptCheckpoint`，`mode:"narrative-g6-continue"`，带 `sourceOutputSha256` 与 `planDigest`；
+`video.studio.repairPrompts` 调既有 `continuePromptCheckpoint`——同 run/attempt，重审 G6 后继续 G7，不新建项目或新 attempt。
+没有 G6 退修回执（早期失败）返回 `NARRATIVE_G6_CHECKPOINT_REQUIRED`，没有伪造 ready。
+
+## 4. 后续实现顺序（每一步独立 PR，独立正反证）
+
+1. **narrative G7 续审**：接上 G7 独立拒绝的 checkpoint；复用上一次已通过的 G6 合同，不重审 G6。
+2. **G8 continuation plan**：只读 skill 汇总 `productionG8Status`；下一动作是“等审批 / 用同 g8ApprovalId 重投 / 对账未知 / 停止（过期、已核销）”，不新建资格。
+3. **narrative G2–G4 gate checkpoint**：复制已验证的过门证据，按失败门恢复，保持原 attempt/输入。
+4. **G5 独立续接**：用同一 manifest/copies 的字节证明重验，不生成新图。
+5. 让营销与 narrative 共用一套 plan 形状与测试夹具，避免两套语义漂移。
+
+这份矩阵不把“计划”写成“已实现”：没有列在 §3 的项，不对外宣称支持。
