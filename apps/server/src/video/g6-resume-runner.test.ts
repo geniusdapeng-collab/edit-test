@@ -309,6 +309,34 @@ describe("bound G6 stage runner", { timeout: 30_000 }, () => {
     expect(saved.failure.decisionId).toBe(f.g6.decisionId);
     await saved.lease.release();
   });
+  it("recovers G6 after a G4 continuation rewrote G2–G4 proofs in its own directory", async () => {
+    const f = await fixture();
+    const workDir = f.args().workDir;
+    const gateDir = join(workDir, "gates", input.projectId, "attempt-3");
+    const dir = join(gateDir, "narrative-gate-continuation", "d".repeat(64));
+    await mkdir(dir, { recursive: true });
+    const specs: Array<[number, string, string]> = [[0, "G2_THEME", "theme.confirm"], [1, "G3_INSIGHT", "insight.confirm"],
+      [2, "G4_PRD", "prd.confirm"]];
+    for (const [i, key, action] of specs) {
+      const reportPath = join(dir, key + ".md"), text = key + " 续跑通过后的新报告 fixture";
+      await writeFile(reportPath, text);
+      const sha = createHash("sha256").update(text).digest("hex");
+      const passed = { status: "passed" as const, detail: "fixture", evidenceRef: "fixture" };
+      const { receipt } = evaluateVideoSystemAutoApproval(true, {
+        gateKey: key, action, artifactSha256: sha, factHash: sha, expectedFactHash: sha,
+        deterministicChecks: [{ ...passed, id: "fixture", category: "deterministic" as const, status: "passed" as const }],
+        budget: passed, qualification: passed, permission: passed, fence: passed,
+        evidenceRefs: [{ id: "gate:" + key, kind: "file", sha256: sha, ref: relative(workDir, reportPath) }],
+      });
+      f.output.productionEvidence.gates[i] = { ...f.previous[i]!, autoApproval: receipt,
+        evidence: [{ path: reportPath, sha256: sha, scope: "complete-text" as const }] };
+    }
+    f.candidate.output_sha256 = (await f.store.writeJsonAtomic(outputRef, f.output)).sha256;
+    const saved = await open();
+    expect(saved.gates.slice(0, 3).every(gate => (gate.evidence as Array<{ path: string }>)[0]!.path.startsWith(dir + "/"))).toBe(true);
+    expect(saved.continuationDir).toBe(join(gateDir, "g6-continuation"));
+    await saved.lease.release();
+  });
   it("archives every failed review byte without a new stage or another try after restart", async () => {
     const f = await fixture(), saved = await open();
     const output = { success: false, feedback: "改".repeat(24000), evidence: f.output.productionEvidence };

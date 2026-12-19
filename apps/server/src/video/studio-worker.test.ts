@@ -1614,3 +1614,67 @@ describe("预生产恢复接入实际 worker 租约", () => {
     }
   });
 });
+
+describe("narrative G4 gateway snapshot", () => {
+  it("writes the exact requirementDiscovery.data snapshot only after a passed G3", async () => {
+    useNarrativeProject();
+    const discovery = { upstreamFields: { theme: "测试主题" }, audienceProfile: { primaryAudience: { ageRange: "30-45" } },
+      sceneStructure: { scenes: [] }, riskAssessment: { technicalRisks: [] }, referenceCases: { filmReferences: [] } };
+    const review = doubles.review.getMockImplementation()!;
+    doubles.review.mockImplementation(async options => {
+      const verdict = await review(options);
+      if (options.context.gate !== "G4_PRD") return verdict;
+      return { ...verdict, approved: false, status: "failed", score: 58, reason: "PRD 需要退修" };
+    });
+    doubles.runPreproduction.mockImplementation(async () => {
+      const onApproval = doubles.studioConfigs.at(-1)!.onApproval;
+      for (const gate of ["G2_THEME", "G3_INSIGHT", "G4_PRD"]) {
+        await onApproval({ gate, vendorType: "test-gate", runId: "vendor-run", title: "完整确认单",
+          contentMd: "具体场景、角色、动作与镜头交付标准。".repeat(20) });
+      }
+      const base = success();
+      return { ...base, success: false,
+        confirmations: { ...base.confirmations, creativeTheme: { approved: true,
+          theme: { type: "叙事", theme: "测试主题", description: "测试主题描述", duration_sec: 30 } },
+          requirementList: { approved: true, requirementList: { title: "测试主题", keyPoints: ["测试"] } } },
+        stages: { ...base.stages, requirementDiscovery: { data: discovery } } };
+    });
+    const { entry, projectId } = await runToTerminal(false);
+    expect(entry.status).toBe("failed");
+    const output = await archiveOutput(projectId, 1);
+    const state = output.narrativeGateState as Record<string, any>;
+    expect(state.schemaVersion).toBe("workloom.narrative-gate-state/v1");
+    expect(state.scope === undefined).toBe(true);
+    expect(state.projectId).toBe(projectId);
+    expect(state.attempt).toBe(1);
+    expect(state.gate).toBe("G3_INSIGHT");
+    expect(state.discovery).toEqual(discovery);
+    expect(state.discoverySha256).toBe(sha256Json(discovery));
+    const gates = (output.productionEvidence as { gates: Array<Record<string, any>> }).gates;
+    expect(gates.map(gate => gate.gate)).toEqual(["G2_THEME", "G3_INSIGHT", "G4_PRD"]);
+    expect(state.gateArtifactSha256).toBe(gates[1]!.autoApproval.artifactSha256);
+  });
+
+  it("does not fabricate a discovery snapshot after G3 was rejected", async () => {
+    useNarrativeProject();
+    const review = doubles.review.getMockImplementation()!;
+    doubles.review.mockImplementation(async options => {
+      const verdict = await review(options);
+      if (options.context.gate !== "G3_INSIGHT") return verdict;
+      return { ...verdict, approved: false, status: "failed", score: 42, reason: "需求清单需要退修" };
+    });
+    doubles.runPreproduction.mockImplementation(async () => {
+      const onApproval = doubles.studioConfigs.at(-1)!.onApproval;
+      for (const gate of ["G2_THEME", "G3_INSIGHT"]) {
+        await onApproval({ gate, vendorType: "test-gate", runId: "vendor-run", title: "完整确认单",
+          contentMd: "具体场景、角色、动作与镜头交付标准。".repeat(20) });
+      }
+      return { ...success(), success: false,
+        stages: { ...success().stages, requirementDiscovery: { data: { fake: "must not be read" } } } };
+    });
+    const { entry, projectId } = await runToTerminal(false);
+    expect(entry.status).toBe("failed");
+    const output = await archiveOutput(projectId, 1);
+    expect(output.narrativeGateState).toBeUndefined();
+  });
+});
