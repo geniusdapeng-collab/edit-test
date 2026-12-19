@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  rows: vi.fn(), prepare: vi.fn(), prepareG7: vi.fn(), continue: vi.fn(), continueG7: vi.fn(),
+  rows: vi.fn(), prepare: vi.fn(), prepareG7: vi.fn(), prepareG2: vi.fn(),
+  continue: vi.fn(), continueG7: vi.fn(),
 }));
 vi.mock("./archive-host.js", async original => ({ ...(await original() as object), scopedRows: mocks.rows }));
 vi.mock("./g6-resume-runner.js", () => ({ prepareG6Resume: mocks.prepare }));
 vi.mock("./g7-resume-runner.js", () => ({ prepareG7Resume: mocks.prepareG7 }));
+vi.mock("./narrative-gate-resume-runner.js", () => ({ prepareNarrativeGateResume: mocks.prepareG2 }));
 vi.mock("./studio-worker.js", () => ({ continuePromptCheckpoint: mocks.continue, continueG7Review: mocks.continueG7 }));
 
 import { readNarrativePromptRepairPlan, repairNarrativePromptPrompts } from "./narrative-prompt-repair.js";
@@ -34,6 +36,7 @@ beforeEach(() => {
   mocks.rows.mockResolvedValue([row()]);
   mocks.continue.mockResolvedValue({ kind: "resumed", runId, attempt: 3, stage: "preproduction" });
   mocks.prepareG7.mockRejectedValue(new Error("G7_RESUME_GATES"));
+  mocks.prepareG2.mockRejectedValue(new Error("G2_RESUME_NOT_GATE"));
   mocks.continueG7.mockResolvedValue({ kind: "resumed", runId, attempt: 3, stage: "preproduction" });
 });
 
@@ -131,5 +134,60 @@ describe("narrative G7 continuation plan", () => {
     expect(plan).toMatchObject({ kind: "ready", mode: "narrative-g6-continue" });
     expect(mocks.prepareG7).toHaveBeenCalledTimes(1);
     expect(mocks.prepare).toHaveBeenCalledTimes(1);
+  });
+});
+
+function g2Context() {
+  return {
+    projectId, runId, attempt: 3,
+    gates: [{ gate: "G2_THEME", approved: false, status: "failed" }],
+    failure: { outputSha256: sha, decisionId: "g2-evidence-digest" },
+    lease: { release: vi.fn(async () => undefined) },
+  } as never;
+}
+
+describe("narrative G2 continuation plan", () => {
+  it("returns a G2 ready plan from a verified one-gate rejected source", async () => {
+    const ctx = g2Context();
+    mocks.prepareG2.mockResolvedValueOnce(ctx);
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "ready", pipelineKind: "narrative", mode: "narrative-g2-continue",
+      projectId, expectedLatestAttempt: 3, sourceRunId: runId, sourceOutputSha256: sha,
+      retainedGates: [], retainedShotCount: 0, authoringFields: [] });
+    expect(mocks.prepareG2).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
+    expect(mocks.prepareG7).not.toHaveBeenCalled();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect((ctx as unknown as { lease: { release: ReturnType<typeof vi.fn> } }).lease.release)
+      .toHaveBeenCalledTimes(1);
+  });
+
+  it("dispatches repairPrompts through the same-round G2 continuation, not G7 or G6", async () => {
+    mocks.prepareG2.mockResolvedValue(g2Context());
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    if (plan.kind !== "ready") throw new Error("expected ready plan");
+    const result = await repairNarrativePromptPrompts(scope, { projectId,
+      expectedLatestAttempt: plan.expectedLatestAttempt, planDigest: plan.planDigest }, "MEM-01");
+    expect(result).toEqual({ kind: "started", runId, sourceAttempt: 3 });
+    expect(mocks.continue).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
+    expect(mocks.continueG7).not.toHaveBeenCalled();
+  });
+
+  it("reports an exhausted G2 source as unavailable instead of falling through", async () => {
+    mocks.prepareG2.mockRejectedValueOnce(new Error("G2_RESUME_RETRY_EXHAUSTED"));
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "unavailable", pipelineKind: "narrative",
+      code: "NARRATIVE_G2_RESUME_EXHAUSTED" });
+    expect(mocks.prepareG7).not.toHaveBeenCalled();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+  });
+
+  it("keeps the G7 and G6 plan paths when the source is not a G2-only rejection", async () => {
+    // The default G2 mock rejects with G2_RESUME_NOT_GATE; G7 still returns its context.
+    mocks.prepareG7.mockResolvedValueOnce(g7Context());
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "ready", mode: "narrative-g7-continue" });
+    expect(mocks.prepareG2).toHaveBeenCalledTimes(1);
   });
 });

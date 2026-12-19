@@ -21,7 +21,7 @@
 | 门 | 已有机制 | 完整设计 | 当前实现状态（2026-12-19） |
 |---|---|---|---|
 | G1／Dossier | 营销片来源事实、原始资料有效期；不进入 `resumeGate` | 来源过期或造假不能靠续接修；必须换来源。通过后只读保存。 | 既有边界。不做“改写事实”的续接。 |
-| G2／主题 | 营销片 `g3-resume-runner` 支持 `resumeGate: G2_THEME`；narrative 尚无 | 无上游门可保留。失败时只重做主题，原始 intent、brief、人物授权不能动。narrative 需 gate checkpoint：保留 G1/来源不变，保存上一主题被拒的决策哈希。 | 营销：已有。narrative：待建（目前只能 `video.studio.resume restartPreproduction`，会重走全前期，不算已覆盖）。 |
+| G2／主题 | 营销片 `g3-resume-runner` 支持 `resumeGate: G2_THEME`；narrative 本轮新增 `narrative-gate-resume-runner`（仅 G2_THEME，同 attempt） | 无上游门可保留。失败时只重做主题，原始 intent、brief、人物授权不能动。narrative gate checkpoint 校验唯一 G2 拒绝门、receipt/artifact 哈希与范围，新门绑定 `supersedesDecisionId`，每源最多一次同轮续接。 | 营销：已有。narrative G2：已有（`continuePrompts`/`promptRepairPlan` mode `narrative-g2-continue`）。G3/G4：待建；此前 G3/G4 失败仍只能 `video.studio.resume restartPreproduction`。 |
 | G3／洞察 | 营销片 `resumeGate: G3_INSIGHT` | 保留 G2 通过证据；只重做 G3，不重发 G2。需要保存 G2 票、G3 退修诊断与过门原件摘要。 | 营销：已有。narrative：待建。 |
 | G4／PRD | 营销片 `resumeGate: G4_PRD`；已有营销 G4 原稿重审、固定需求合同 | 保留 G2/G3；只重写 G4。要核对逐场时长、画面、道具与已审 G2/G3 一致。 | 营销：已有。narrative：待建。 |
 | G5／定妆／肖像 | 营销已有 `archive-reuse-acceptance`；无 `resumeGate` | 只重验当前项目复制图与同一 manifest 字节，不重出图、不改换人。必须把“已验收图 = 当前复制的同一字节”作为证据；不一致就停止。 | 全类型：复用校验已有；G5 独立续接入口待建。 |
@@ -36,6 +36,7 @@
 `video.studio.promptRepairPlan` 从**最新失败 **narrative preproduction** 读回 G2–G4 通过门、G6 退修证据和 `promptCheckpoint`，`mode:"narrative-g6-continue"`，带 `sourceOutputSha256` 与 `planDigest`；
 `video.studio.repairPrompts` 调既有 `continuePromptCheckpoint`——同 run/attempt，重审 G6 后继续 G7，不新建项目或新 attempt。
 没有 G6 退修回执（早期失败）返回 `NARRATIVE_G6_CHECKPOINT_REQUIRED`，没有伪造 ready。
+narrative G2 失败（最新输出唯一 G2_THEME 拒绝门）另有 `video.studio.promptRepairPlan` → `mode:"narrative-g2-continue"`，`repairPrompts`/`continuePrompts` 经 `narrative-gate-resume-runner` 同 attempt 重审 G2；不保留通过门，`supersedesDecisionId` 绑定原拒绝决策。
 
 **narrative G7 续审（T-2026-1220-0100）**：G6 通过后保存 hash-bound 的 `promptReviewedCheckpoint`（G6 审后、可能修过字段的 shots；`g6-checkpoint` 仍只是送审前草稿）；G6 通过/G7 拒绝的 5 门源由 `prepareG7Resume` 验出，`reviewRecoveredFinalPackage` 只调用 G7 并复用 G6 proof/合同，G6 proof 与旧门逐字节保留。成功继续既有 G5 复用验收与 prompts/shotlist 手交；新失败或成功都写 `finalContinuation` 并沿 ledger 输出 hash 逐环复核。G7 独立拒绝后最多续审 1 次（`finalContinuation.serial/limit` 与 G7 gate `finalReviewResume`），再拒为 `G7_RESUME_RETRY_EXHAUSTED` / plan `NARRATIVE_G7_RESUME_EXHAUSTED`。`video.studio.promptRepairPlan` 对 G7 源返回 `mode:"narrative-g7-continue"`，`repairPrompts` 调 `continueG7Review` 并沿用 `planDigest/expectedLatestAttempt` 检查。
 

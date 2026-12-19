@@ -148,7 +148,8 @@ async function gateDirectory(gate: Row, binding: Binding, name: "G6_PROMPT" | "G
   const parts = rel.split(/[\\/]/u);
   const allowed = rel === "" || rel === "g6-continuation"
     || parts.length === 3 && parts[0] === "g6-continuation" && parts[1] === "reviews" && hash(parts[2])
-    || parts.length === 2 && parts[0] === "g7-continuation" && hash(parts[1]);
+    || parts.length === 2 && parts[0] === "g7-continuation" && hash(parts[1])
+    || parts.length === 2 && parts[0] === "narrative-gate-continuation" && hash(parts[1]);
   check(allowed && await realpath(dir) === dir, "REPORT_DIR");
   return dir;
 }
