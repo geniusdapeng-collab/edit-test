@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { runWithConfirmationHandler, type ConfirmationHandler } from "./confirmation.js";
 import { resolveGate, type GateVerdict } from "./gates.js";
 import { WorkloomLLMEngine } from "./llm-adapter.js";
@@ -53,6 +54,7 @@ import {
 } from "./marketing-prompt-contract.js";
 import { configureRequirementRetryPolicy } from "./requirement-retry-policy.js";
 import { prepareMarketingG3Resume, type MarketingResume } from "./marketing-g3-resume.js";
+import { narrativeGateReplayAccepted, type NarrativeGateResume } from "./narrative-gate-resume.js";
 import { alignMarketingNarration } from "./marketing-narration-tail.js";
 import { installMarketingResumeArchive } from "./marketing-resume-archive.js";
 import { withMarketingFusionCheckpoint } from "./marketing-fusion-checkpoint.js";
@@ -183,6 +185,8 @@ export interface StudioConfig {
   llm: WorkloomLLMEngine;
   /** Host-verified marketing checkpoint in this project and attempt. Never read from user metadata. */
   marketingResume?: MarketingResume;
+  /** Host-verified same-attempt G3/G4 continuation for narrative. Never from HTTP metadata. */
+  narrativeGateResume?: NarrativeGateResume;
   /** Private initial gate directory. Continuations always use their own exclusive directory. */
   marketingArchiveDirectory?: string;
   /** Host records the original decision after the native G4 snapshot, before script production. */
@@ -319,6 +323,10 @@ export class VideoStudio {
       && (!input.isMarketing || cfg.deferRender !== true || cfg.narrativeDraft
         || (cfg.marketingResume && cfg.marketingArchiveDirectory !== undefined))) {
       throw new Error("MARKETING_G3_RESUME_INVALID: 续办只适用于宿主接管渲染的营销前期");
+    }
+    if (cfg.narrativeGateResume && (input.isMarketing || cfg.narrativeDraft || cfg.marketingResume
+      || cfg.marketingArchiveDirectory !== undefined)) {
+      throw new Error("NARRATIVE_GATE_RESUME_INVALID: 只适用于 narrative 同轮 G3/G4 续跑");
     }
     if (input.isMarketing) {
       if (!verified || verified.projectId !== input.projectId || createHash("sha256").update(verified.rawJson).digest("hex") !== verified.sha256) {
@@ -489,6 +497,23 @@ export class VideoStudio {
       }
       const contentMd = themeAuthority ? requirementThemeApprovalPayload(themeAuthority, req.content)
         : (normalizedPrompt?.value ?? req.content) + (resume && (gate === "G3_INSIGHT" || gate === "G4_PRD") ? resume.supplement : "");
+      if (cfg.narrativeGateResume) {
+        const restored = cfg.narrativeGateResume;
+        if (gate === "G2_THEME") {
+          // The replay must reproduce exactly the bytes the original G2
+          // reviewer approved. Otherwise stop; never mint a fresh approval.
+          if (!narrativeGateReplayAccepted(restored, "G2_THEME", contentMd)) {
+            throw new Error("NARRATIVE_GATE_RESUME_INVALID: 恢复主题生成的 G2 摘要与已审原件不一致");
+          }
+          return { approved: true, reason: "same-round restored G2_THEME", suggestions: [] };
+        }
+        if (gate === "G3_INSIGHT" && restored.resumeGate === "G4_PRD") {
+          if (!narrativeGateReplayAccepted(restored, "G3_INSIGHT", contentMd)) {
+            throw new Error("NARRATIVE_GATE_RESUME_INVALID: 恢复的 G3 洞察报告与已审原件不一致");
+          }
+          return { approved: true, reason: "same-round restored G3_INSIGHT", suggestions: [] };
+        }
+      }
       await emit({
         kind: "pipeline.gate.requested",
         projectId: input.projectId,
@@ -1104,6 +1129,43 @@ export class VideoStudio {
         if (archiveDirectory !== undefined) {
           const replay = cfg.marketingResume?.resumeGate === "G6_PROMPT" || cfg.marketingResume?.resumeGate === "G7_FINAL";
           nativeArchive = installMarketingResumeArchive(system, archiveDirectory, replay ? undefined : cfg.onMarketingG4Archived, archive);
+        }
+        if (cfg.narrativeGateResume) {
+          const restored = cfg.narrativeGateResume;
+          const themeTask = structuredClone(restored.theme);
+          if (!themeTask || typeof themeTask !== "object" || Array.isArray(themeTask)) {
+            throw new Error("NARRATIVE_GATE_RESUME_INVALID: 缺少已审 G2 主题");
+          }
+          const themeResult: Record<string, unknown> = { tasks: [themeTask] };
+          if (typeof themeTask._originalStoryText === "string") themeResult._originalStoryText = themeTask._originalStoryText;
+          const themeGenerator = (system as unknown as { creativeThemeGenerator?: Record<string, unknown> }).creativeThemeGenerator;
+          if (!themeGenerator || typeof themeGenerator.generate !== "function") {
+            throw new Error("NARRATIVE_GATE_RESUME_INVALID: vendor 缺少 CreativeThemeGenerator.generate");
+          }
+          themeGenerator.generate = async () => structuredClone(themeResult);
+          if (restored.resumeGate === "G4_PRD") {
+            const discovery = structuredClone(restored.discovery);
+            const requirementList = structuredClone(restored.requirements);
+            if (!discovery || typeof discovery !== "object" || Array.isArray(discovery)
+              || !requirementList || typeof requirementList !== "object" || Array.isArray(requirementList)) {
+              throw new Error("NARRATIVE_GATE_RESUME_INVALID: 缺少已审 G3 discovery/需求清单快照");
+            }
+            const engine = (system as unknown as { requirementDiscoveryEngine?: Record<string, unknown> }).requirementDiscoveryEngine;
+            if (!engine || typeof engine.discover !== "function") {
+              throw new Error("NARRATIVE_GATE_RESUME_INVALID: vendor 缺少 requirementDiscoveryEngine.discover");
+            }
+            const sanitize = engine._sanitizeUpstreamFields;
+            engine.discover = async function(this: unknown, upstreamFields: unknown) {
+              if (typeof sanitize === "function") {
+                const sanitized = (sanitize as (this: unknown, value: unknown) => unknown).call(this, upstreamFields);
+                if (!isDeepStrictEqual(sanitized, (discovery as Record<string, unknown>).upstreamFields)) {
+                  throw new Error("NARRATIVE_GATE_RESUME_INVALID: 恢复的 G3 discovery 上游字段与当前已审主题不一致");
+                }
+              }
+              return structuredClone(discovery);
+            };
+            (system as unknown as Record<string, unknown>)._convertDiscoveryToRequirementList = async () => structuredClone(requirementList);
+          }
         }
         const create = () => withVendorDurationProjectionScope(projectionOptions, () => withPrdAuthorityScope(prdAuthority, () => withRequirementContractScope(metadata, () => withPortraitArchivePlan(portraitRuntime, () =>
           cfg.narrativeDraft

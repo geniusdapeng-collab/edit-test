@@ -5,9 +5,10 @@ import { dirname, join, relative } from "node:path";
 import { createHash } from "node:crypto";
 import { ArchiveStore, type StageContext } from "@hyperreality/video-studio";
 import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
+import { sha256Json } from "@workloom/pipeline-control";
 import type { ProjectLease } from "./archive-host.js";
 import { createPreproductionResumeSnapshot } from "./archive-resume.js";
-import { prepareNarrativeGateResume, type NarrativeGateResumeContext } from "./narrative-gate-resume-runner.js";
+import { NARRATIVE_GATE_STATE_SCHEMA, prepareNarrativeGateResume, type NarrativeGateResumeContext } from "./narrative-gate-resume-runner.js";
 
 const { acquire, append } = vi.hoisted(() => ({ acquire: vi.fn(), append: vi.fn() }));
 vi.mock("./archive-host.js", async importOriginal => ({
@@ -70,7 +71,10 @@ function portraitNotApplicable() {
     degraded: false, evidence: [], basis: "no-characters-or-products" };
 }
 
-async function fixture() {
+type GateName = "G2_THEME" | "G3_INSIGHT" | "G4_PRD";
+const gateOrder: GateName[] = ["G2_THEME", "G3_INSIGHT", "G4_PRD"];
+
+async function fixture(sourceGate: GateName = "G2_THEME") {
   const store = new ArchiveStore(root, scope.workspaceId, input.projectId);
   const workDir = join(root, "workspaces", scope.workspaceId);
   const gateDir = join(workDir, "gates", input.projectId, "attempt-3");
@@ -86,15 +90,32 @@ async function fixture() {
   const stageInput = { pipelineKind: "narrative", isMarketing: false, resumeSnapshot };
   await store.writeJsonAtomic(inputRef, { stageId: "preproduction", attempt: 3, input: stageInput,
     startedAt: projectCreatedAt });
-  const g2 = await gate("G2_THEME", false, gateDir, workDir);
+  const gateIndex = gateOrder.indexOf(sourceGate);
+  const gates: Array<Record<string, any>> = [];
+  for (let i = 0; i < gateIndex; i++) gates.push(await gate(gateOrder[i]!, true, gateDir, workDir));
+  gates.push(await gate(sourceGate, false, gateDir, workDir));
+  const theme = { type: "叙事", theme: "测试主题", description: "测试主题描述", duration_sec: 30 };
+  const requirements = { title: "测试主题", keyPoints: ["测试"], characters: [], structure: { scenes: [] }, creativeIntensity: 0.5 };
+  const discovery = { upstreamFields: { theme: "测试主题" }, audienceProfile: { primaryAudience: {} },
+    sceneStructure: {}, riskAssessment: {}, referenceCases: {} };
+  const confirmations: Record<string, any> = {};
+  if (gateIndex >= 1) confirmations.creativeTheme = { approved: true, theme };
+  if (gateIndex >= 2) confirmations.requirementList = { approved: true, requirementList: requirements };
   const evidence = { schemaVersion: "workloom.preproduction-authority/v1", issuer: "workloom.studio-worker",
     pipelineKind: "narrative", tenantId: scope.tenantId, workspaceId: scope.workspaceId,
-    projectId: input.projectId, runId: input.expectedRunId, attempt: 3, gates: [g2] };
-  const output = { success: false, degraded: false, productionEvidence: evidence,
-    modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }], vendorConfirmations: {} };
+    projectId: input.projectId, runId: input.expectedRunId, attempt: 3, gates };
+  const output: Record<string, any> = { success: false, degraded: false, productionEvidence: evidence,
+    modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }], vendorConfirmations: confirmations };
+  if (gateIndex >= 2) output.narrativeGateState = {
+    schemaVersion: NARRATIVE_GATE_STATE_SCHEMA, projectId: input.projectId, runId: input.expectedRunId,
+    attempt: 3, gate: "G3_INSIGHT", gateArtifactSha256: gates[1]!.autoApproval.artifactSha256,
+    discoverySha256: sha256Json(discovery), themeSha256: sha256Json(theme),
+    requirementsSha256: sha256Json(requirements), discovery,
+  };
   const candidate = { id: "SR-1", created_at: projectCreatedAt, input_ref: inputRef, output_ref: outputRef,
     output_sha256: (await store.writeJsonAtomic(outputRef, output)).sha256,
-    error_class: "GATE_REJECTED", error_msg: "G2 rejected" };
+    error_class: "GATE_REJECTED", error_msg: sourceGate === "G2_THEME" ? "G2 rejected"
+      : sourceGate === "G3_INSIGHT" ? "G3 rejected" : "G4 rejected" };
   const original = await store.readBytes(outputRef);
   const lease: ProjectLease = { projectId: input.projectId, release,
     withScopedTransaction: fn => fn({ query } as unknown as import("pg").PoolClient) };
@@ -125,11 +146,12 @@ async function fixture() {
     candidate.output_sha256 = (await store.writeJsonAtomic(outputRef, next)).sha256;
   };
   const continuationDir = (outputSha256: string) => join(gateDir, "narrative-gate-continuation", outputSha256);
-  return { store, workDir, gateDir, lease, candidate, original, stageInput, evidence, output, g2, bound, write, continuationDir };
+  return { store, workDir, gateDir, lease, candidate, original, stageInput, evidence, output,
+    g2: gates[0], gates, lastGate: gates[gateIndex]!, sourceGate, theme, requirements, discovery, bound, write, continuationDir };
 }
 
 function lineage(saved: NarrativeGateResumeContext) {
-  return { gate: "G2_THEME", runId: saved.runId, stageRunId: saved.stageRunId, attempt: saved.attempt,
+  return { gate: saved.resumeGate, runId: saved.runId, stageRunId: saved.stageRunId, attempt: saved.attempt,
     sourceOutputSha256: saved.failure.outputSha256, sourceDecisionId: saved.failure.decisionId };
 }
 
@@ -289,4 +311,113 @@ describe("narrative G2 gate resume runner", { timeout: 30_000 }, () => {
     await expect(open()).rejects.toThrow("G2_RESUME_RETRY_EXHAUSTED");
     await saved.lease.release();
   });
+});
+
+describe("narrative G3/G4 gate resume runner", { timeout: 30_000 }, () => {
+  it("accepts a verified G3 source and restores the approved theme and G2 report", async () => {
+    const f = await fixture("G3_INSIGHT"), saved = await f.bound();
+    expect(saved.resumeGate).toBe("G3_INSIGHT");
+    expect(saved.gates.map(g => g.gate)).toEqual(["G2_THEME", "G3_INSIGHT"]);
+    expect(saved.passedGates.map(g => g.gate)).toEqual(["G2_THEME"]);
+    expect(saved.failure.decisionId).toBe(f.lastGate!.autoApproval.evidenceDigest);
+    expect(saved.restore).toEqual({ theme: f.theme, g2Text: "通过：G2_THEME fixture" });
+    expect(saved.restore?.discovery).toBeUndefined();
+    await saved.lease.release();
+  });
+
+  it("accepts a verified G4 source with its hash-bound discovery snapshot", async () => {
+    const f = await fixture("G4_PRD"), saved = await f.bound();
+    expect(saved.resumeGate).toBe("G4_PRD");
+    expect(saved.gates.map(g => g.gate)).toEqual(["G2_THEME", "G3_INSIGHT", "G4_PRD"]);
+    expect(saved.passedGates.map(g => g.gate)).toEqual(["G2_THEME", "G3_INSIGHT"]);
+    expect(saved.restore).toEqual({ theme: f.theme, requirements: f.requirements, discovery: f.discovery,
+      g2Text: "通过：G2_THEME fixture", g3Text: "通过：G3_INSIGHT fixture" });
+    expect(saved.failure.decisionId).toBe(f.lastGate!.autoApproval.evidenceDigest);
+    await saved.lease.release();
+  });
+
+  it.each(["missing-state", "discovery", "discovery-sha", "artifact-sha", "theme-sha", "too-large"])(
+    "rejects a tampered G4 %s snapshot before claiming", async mode => {
+      const f = await fixture("G4_PRD");
+      await f.write(out => {
+        const state = out.narrativeGateState;
+        if (mode === "missing-state") delete out.narrativeGateState;
+        if (mode === "discovery") state.discovery.audienceProfile.extra = "changed";
+        if (mode === "discovery-sha") state.discoverySha256 = "a".repeat(64);
+        if (mode === "artifact-sha") state.gateArtifactSha256 = "a".repeat(64);
+        if (mode === "theme-sha") state.themeSha256 = "a".repeat(64);
+        if (mode === "too-large") {
+          state.discovery.big = "x".repeat(1_000_000);
+          state.discoverySha256 = sha256Json(state.discovery);
+        }
+      });
+      await expect(open()).rejects.toThrow("G2_RESUME_STATE");
+    });
+
+  it("rejects a changed predecessor gate proof or an invalid gate order", async () => {
+    const f = await fixture("G3_INSIGHT");
+    await f.write(out => { out.productionEvidence.gates[0].autoApproval.artifactSha256 = "a".repeat(64); });
+    await expect(open()).rejects.toThrow();
+    const g = await fixture("G4_PRD");
+    await g.write(out => { out.productionEvidence.gates = [out.productionEvidence.gates[0], out.productionEvidence.gates[2]]; });
+    await expect(open()).rejects.toThrow("G2_RESUME_NOT_GATE");
+  });
+
+  it("chains a G2 continuation that later rejected G3 into a G3 continuation, then exhausts G3 once", async () => {
+    const f = await fixture(), saved = await f.bound();
+    const dir = saved.continuationDir, workDir = f.workDir;
+    await saved.runner.run("preproduction", f.stageInput, async () => {
+      const g2 = { ...await gate("G2_THEME", true, dir, workDir), supersedesDecisionId: saved.failure.decisionId };
+      const g3 = await gate("G3_INSIGHT", false, dir, workDir);
+      return { output: { success: false, degraded: false, narrativeGateContinuation: lineage(saved),
+        modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+        productionEvidence: { ...f.evidence, gates: [g2, g3] },
+        vendorConfirmations: { creativeTheme: { approved: true, theme: f.theme } } },
+      outcome: { status: "failed" as const, errorClass: "GATE_REJECTED", errorMsg: "G3 rejected" } };
+    });
+    const next = await open();
+    expect(next.resumeGate).toBe("G3_INSIGHT");
+    expect(next.gates.map(g => g.gate)).toEqual(["G2_THEME", "G3_INSIGHT"]);
+    expect(next.passedGates.map(g => g.gate)).toEqual(["G2_THEME"]);
+    expect(next.restore).toEqual({ theme: f.theme, g2Text: "通过：G2_THEME fixture" });
+    expect(next.failure.outputSha256).toBe(f.candidate.output_sha256);
+
+    const dir2 = next.continuationDir;
+    await next.runner.run("preproduction", f.stageInput, async () => {
+      const g3 = { ...await gate("G3_INSIGHT", false, dir2, workDir), supersedesDecisionId: next.failure.decisionId };
+      return { output: { success: false, degraded: false, narrativeGateContinuation: lineage(next),
+        modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+        productionEvidence: { ...f.evidence, gates: [next.passedGates[0]!, g3] },
+        vendorConfirmations: { creativeTheme: { approved: true, theme: f.theme } } },
+      outcome: { status: "failed" as const, errorClass: "GATE_REJECTED", errorMsg: "G3 rejected again" } };
+    });
+    await expect(open()).rejects.toThrow("G3_RESUME_RETRY_EXHAUSTED");
+  });
+
+  it.each(["G3_INSIGHT", "G4_PRD"] as const)(
+    "completes the full gate chain after a %s continuation", async resumeGate => {
+      const f = await fixture(resumeGate), saved = await f.bound();
+      const dir = saved.continuationDir, workDir = f.workDir;
+      await saved.runner.run("preproduction", f.stageInput, async ctx => {
+        const newGates: Array<Record<string, any>> = [];
+        const keys = resumeGate === "G3_INSIGHT"
+          ? ["G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"]
+          : ["G4_PRD", "G6_PROMPT", "G7_FINAL"];
+        for (const key of keys) newGates.push(await gate(key, true, dir, workDir));
+        newGates[0]!.supersedesDecisionId = saved.failure.decisionId;
+        const prompts = await ctx.writeArtifact(stem + ".prompts.json", { shots: [] });
+        const shotlist = await ctx.writeArtifact(stem + ".shotlist.json", { draft: true, shots: [] });
+        return { output: { success: true, degraded: false, narrativeGateContinuation: lineage(saved),
+          modelCallOutcomes: [{ dispatchOutcome: "verified-complete" }],
+          promptsRef: stem + ".prompts.json", promptsSha256: prompts!.sha256,
+          cliShotlistRef: stem + ".shotlist.json", cliShotlistSha256: shotlist!.sha256,
+          productionEvidence: { ...f.evidence, gates: [...saved.passedGates, ...newGates, portraitNotApplicable()] } } };
+      });
+      const out = JSON.parse(await readFile(join(f.store.root, outputRef), "utf8"));
+      expect(out.success).toBe(true);
+      expect(out.productionEvidence.gates.map((g: any) => g.gate)).toEqual(
+        ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL", "G5_PORTRAIT"]);
+      expect(out.narrativeGateContinuation).toEqual(lineage(saved));
+      await saved.lease.release();
+    });
 });

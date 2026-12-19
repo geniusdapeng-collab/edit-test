@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  meta: vi.fn(), g6: vi.fn(), g2: vi.fn(), release: vi.fn(),
+  meta: vi.fn(), g6: vi.fn(), g2: vi.fn(), g7: vi.fn(), release: vi.fn(),
 }));
 vi.mock("./archive-host.js", async original => ({
   ...await original<Record<string, unknown>>(), readProjectMeta: mocks.meta,
@@ -9,7 +9,12 @@ vi.mock("./archive-host.js", async original => ({
 vi.mock("./g6-resume-runner.js", async original => ({
   ...await original<Record<string, unknown>>(), prepareG6Resume: mocks.g6,
 }));
-vi.mock("./narrative-gate-resume-runner.js", () => ({ prepareNarrativeGateResume: mocks.g2 }));
+vi.mock("./narrative-gate-resume-runner.js", async original => ({
+  ...await original<Record<string, unknown>>(), prepareNarrativeGateResume: mocks.g2,
+}));
+vi.mock("./g7-resume-runner.js", async original => ({
+  ...await original<Record<string, unknown>>(), prepareG7Resume: mocks.g7,
+}));
 
 import { continuePromptCheckpoint } from "./studio-worker.js";
 
@@ -31,6 +36,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.meta.mockResolvedValue({ kind: "narrative", createdAt: "2026-01-01T00:00:00.000Z" });
   mocks.release.mockResolvedValue(undefined);
+  mocks.g7.mockRejectedValue(new Error("G7_RESUME_GATES"));
 });
 
 describe("continuePromptCheckpoint narrative dispatch", () => {
@@ -70,5 +76,30 @@ describe("continuePromptCheckpoint narrative dispatch", () => {
     mocks.g6.mockRejectedValueOnce(new Error("G6_RESUME_GATES"));
     mocks.g2.mockRejectedValueOnce(new Error("G2_RESUME_RETRY_EXHAUSTED"));
     await expect(continuePromptCheckpoint(scope, input)).rejects.toThrow("G2_RESUME_RETRY_EXHAUSTED");
+  });
+});
+
+describe("continuePromptCheckpoint G3/G4 dispatch", () => {
+  it.each([["G3_INSIGHT", "G3"], ["G4_PRD", "G4"]] as const)(
+    "routes a %s narrative source through the generalized gate adapter", async (resumeGate, short) => {
+      mocks.g6.mockRejectedValueOnce(new Error("G6_RESUME_GATES"));
+      mocks.g2.mockResolvedValueOnce(g2Context({ resumeGate,
+        gates: [{ gate: "G2_THEME" }, { gate: resumeGate }], passedGates: [{ gate: "G2_THEME" }] }));
+      await expect(continuePromptCheckpoint(scope, { ...input, expectedOutputSha256: "b".repeat(64) }))
+        .rejects.toThrow(`${short}_RESUME_SOURCE_UNBOUND`);
+      expect(mocks.g2).toHaveBeenCalledTimes(1);
+      expect(mocks.release).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("continuePromptCheckpoint G7 fallback", () => {
+  it("uses the G7-only adapter after G6 and gate shapes both miss", async () => {
+    mocks.g6.mockRejectedValueOnce(new Error("G6_RESUME_GATES"));
+    mocks.g2.mockRejectedValueOnce(new Error("G2_RESUME_NOT_GATE"));
+    mocks.g7.mockResolvedValueOnce({ resumeGate: "G7_FINAL", projectId: "P1", runId: "RUN-other", attempt: 3,
+      lease: { projectId: "P1", release: mocks.release } });
+    await expect(continuePromptCheckpoint(scope, input)).rejects.toThrow("G7_RESUME_BINDING_CHANGED");
+    expect(mocks.g7).toHaveBeenCalledTimes(1);
+    expect(mocks.release).toHaveBeenCalledTimes(1);
   });
 });

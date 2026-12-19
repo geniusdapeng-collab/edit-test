@@ -139,8 +139,9 @@ describe("narrative G7 continuation plan", () => {
 
 function g2Context() {
   return {
-    projectId, runId, attempt: 3,
+    projectId, runId, attempt: 3, resumeGate: "G2_THEME",
     gates: [{ gate: "G2_THEME", approved: false, status: "failed" }],
+    passedGates: [],
     failure: { outputSha256: sha, decisionId: "g2-evidence-digest" },
     lease: { release: vi.fn(async () => undefined) },
   } as never;
@@ -189,5 +190,49 @@ describe("narrative G2 continuation plan", () => {
     const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
     expect(plan).toMatchObject({ kind: "ready", mode: "narrative-g7-continue" });
     expect(mocks.prepareG2).toHaveBeenCalledTimes(1);
+  });
+});
+
+function gateContext(resumeGate: "G3_INSIGHT" | "G4_PRD", passedGates: Array<{ gate: string }>) {
+  return {
+    projectId, runId, attempt: 3, resumeGate,
+    gates: [...passedGates, { gate: resumeGate, approved: false, status: "failed" }],
+    passedGates, failure: { outputSha256: sha, decisionId: resumeGate + "-decision" },
+    lease: { release: vi.fn(async () => undefined) },
+  } as never;
+}
+
+describe("narrative G3/G4 continuation plans", () => {
+  it.each([
+    ["G3_INSIGHT", "narrative-g3-continue", [{ gate: "G2_THEME" }]],
+    ["G4_PRD", "narrative-g4-continue", [{ gate: "G2_THEME" }, { gate: "G3_INSIGHT" }]],
+  ] as const)("returns a ready %s plan with the gate-specific mode and retained passed gates", async (resumeGate, mode, passed) => {
+    mocks.prepareG2.mockResolvedValueOnce(gateContext(resumeGate, [...passed]));
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "ready", pipelineKind: "narrative", mode,
+      expectedLatestAttempt: 3, sourceRunId: runId, sourceOutputSha256: sha,
+      retainedGates: passed.map(item => item.gate), authoringFields: [] });
+    expect(mocks.prepareG2).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
+  });
+
+  it("maps G4 exhaustion to its own unavailable code and does not try G6/G7", async () => {
+    mocks.prepareG2.mockRejectedValueOnce(new Error("G4_RESUME_RETRY_EXHAUSTED"));
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "unavailable", code: "NARRATIVE_G4_RESUME_EXHAUSTED" });
+    expect(mocks.prepareG7).not.toHaveBeenCalled();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a G4 repair through continuePromptCheckpoint", async () => {
+    mocks.prepareG2.mockResolvedValue(gateContext("G4_PRD", [{ gate: "G2_THEME" }, { gate: "G3_INSIGHT" }]));
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    if (plan.kind !== "ready") throw new Error("expected ready plan");
+    expect(plan.mode).toBe("narrative-g4-continue");
+    const result = await repairNarrativePromptPrompts(scope, { projectId,
+      expectedLatestAttempt: plan.expectedLatestAttempt, planDigest: plan.planDigest }, "MEM-01");
+    expect(result).toEqual({ kind: "started", runId, sourceAttempt: 3 });
+    expect(mocks.continue).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
   });
 });
