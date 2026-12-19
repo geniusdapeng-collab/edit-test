@@ -86,6 +86,8 @@ describe("真人叙事的已审声音与逐镜节奏", () => {
     "禁止任何旁白、画外音或可辨识人声。",
     "本场无人物声、无器物声、无人声。",
     "无对白、无旁白、无人声，字幕与配乐仅在后期另列。",
+    "不做人声模仿。",
+    "不做任何画外应答或背景人声。",
   ])("完整否定列表不产生发声要求 %s", purpose => {
     const { timing, scenes, plan, bind } = fixture();
     scenes.at(-1)!.purpose = purpose;
@@ -93,6 +95,16 @@ describe("真人叙事的已审声音与逐镜节奏", () => {
     bind();
     expect(timing.approvedNoDialogue).toBe(true);
     expect(scenes.at(-1)!.purpose).toBe(purpose);
+  });
+
+  it("names the field that triggered a speech-conflict rejection", () => {
+    const { timing, scenes, plan, bind } = fixture();
+    scenes.at(-1)!.purpose = "不做字幕卡，但保留对白。";
+    expect(bind).toThrow("触发字段：scenes[4].purpose");
+    plan[0]!.audioRequirements = "无对白，但加一段旁白";
+    scenes.at(-1)!.purpose = "正常";
+    expect(bind).toThrow("触发字段：scenePlan.scenes.audioRequirements[0]");
+    expect(timing.approvedNoDialogue).toBe(false);
   });
 
   it.each([

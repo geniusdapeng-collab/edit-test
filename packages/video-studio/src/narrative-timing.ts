@@ -106,7 +106,7 @@ export function assertNarrativeRhythm(shots: unknown): void {
 // only complete negative clauses, so a following instruction still blocks.
 const speechCue = /台词|人声|口播|配音|旁白|画外音|对白|对话|独白|说话|讲话|说出|念出|朗读|低语|耳语|喊出|唱出|(?:说|喊|念|唱|道)\s*(?:道|[:：“「『"])|\b(?:voice[ -]?over|narration|spoken|dialogue|says?|speaks?)\b/iu;
 const negativeLead = /^(?:全片|全程|本片|本镜|本场)?(?:无|零|禁止|没有|不要|不加|不做|不设|不使用|不添加|不新增|不得出现|不出现|不含|不需要)(?:任何)?/u;
-const excludedItem = /^(?:可辨识的?)?(?:台词|人声|口播|配音|旁白|画外音|对白|对话|独白|说话|字幕卡?|标题卡?|字卡|配乐|音乐|背景音乐)$/u;
+const excludedItem = /^(?:可辨识的?)?(?:台词|人声(?:模仿|语言|解说|表演)?|口播|配音|旁白|画外音|画外应答|背景人声|对白|对话|独白|说话|字幕卡?|标题卡?|字卡|配乐|音乐|背景音乐)$/u;
 
 function isNegativeList(clause: string): boolean {
   const lead = negativeLead.exec(clause);
@@ -126,6 +126,24 @@ function hasSpeechCue(value: unknown): boolean {
     });
   }
   return !!value && typeof value === "object" && Object.values(value).some(hasSpeechCue);
+}
+
+/** Field-level diagnostic only: naming the culprit shortens the next repair pass. */
+function speechCuePath(value: unknown, path: string): string | undefined {
+  if (typeof value === "string") return hasSpeechCue(value) ? path : undefined;
+  if (!value || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const found = speechCuePath(item, `${path}[${index}]`);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    const found = speechCuePath(item, `${path}.${key}`);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 /** Owned by one Studio invocation. The native adapter preserves scene_id but drops source_scene_id. */
@@ -164,7 +182,11 @@ export class NarrativeTiming {
     assertNoSpokenPromptPackage(scenes, "G3");
     assertNoSpokenPromptPackage(plan, "G4");
     if (hasSpeechCue(originalIntent) || hasSpeechCue(scenes) || plan.some(scene => hasSpeechCue(scene.audioRequirements))) {
-      throw new Error("PRD_SPEECH_CONFLICT: 原文、场景或声音说明含发声要求，与逐场空台词不一致");
+      const field = speechCuePath(originalIntent, "customerOriginalIntent")
+        ?? speechCuePath(scenes, "scenes")
+        ?? speechCuePath(plan.map(scene => scene.audioRequirements), "scenePlan.scenes.audioRequirements")
+        ?? "unknown";
+      throw new Error(`PRD_SPEECH_CONFLICT: 原文、场景或声音说明含发声要求，与逐场空台词不一致（触发字段：${field}）`);
     }
     this.silentPortrait = true;
   }
