@@ -88,8 +88,9 @@ async function publish(path: string, bytes: Buffer) {
 }
 
 const actions = new Map([
-  ["G2_THEME", "theme.confirm"], ["G3_INSIGHT", "insight.confirm"], ["G4_PRD", "prd.confirm"],
-  ["G6_PROMPT", "prompt.confirm"], ["G7_FINAL", "preproduction.finalize"],
+  ["G1_DOSSIER", "dossier.confirm"], ["G2_THEME", "theme.confirm"], ["G3_INSIGHT", "insight.confirm"],
+  ["G4_PRD", "prd.confirm"], ["G5_PORTRAIT", "portrait.confirm"], ["G6_PROMPT", "prompt.confirm"],
+  ["G7_FINAL", "preproduction.finalize"],
 ]);
 export async function verifyGate(gate: Row, dir: string, workDir: string, rejected = false) {
   const key = gate.gate;

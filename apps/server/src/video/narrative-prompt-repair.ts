@@ -9,9 +9,11 @@ import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
 import { prepareG7Resume, type G7ResumeContext } from "./g7-resume-runner.js";
 import { prepareNarrativeGateResume, type NarrativeGateResumeContext } from "./narrative-gate-resume-runner.js";
 import { continueG7Review, continuePromptCheckpoint } from "./studio-worker.js";
+import { readG5PromptRepairPlan } from "./g5-prompt-repair.js";
 import {
   NARRATIVE_G2_REPAIR_MODE, NARRATIVE_G3_REPAIR_MODE, NARRATIVE_G4_REPAIR_MODE,
-  NARRATIVE_G7_REPAIR_MODE, NARRATIVE_PROMPT_REPAIR_MODE, SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
+  NARRATIVE_G5_REPAIR_MODE, NARRATIVE_G7_REPAIR_MODE, NARRATIVE_PROMPT_REPAIR_MODE,
+  SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
   type PromptRepairLaunch, type PromptRepairPlanDto, type PromptRepairReady, type PromptRepairRequest,
 } from "./approved-source-plan.js";
 
@@ -151,6 +153,10 @@ export async function readNarrativePromptRepairPlan(
     return unavailable(projectId, row.status === "failed" ? "SOURCE_UNVERIFIED" : "SOURCE_NOT_FAILED",
       "只从当前最新、已明确失败的叙事预生产尝试接续；运行中、已完成或结果待核实不能重跑。");
   }
+  // G5 is a common last-gate checkpoint for both pipelines; its fresh plan
+  // never re-enters a prompt field review.
+  const g5Plan = await readG5PromptRepairPlan(scope, projectId, operatorId, "narrative");
+  if (g5Plan) return g5Plan;
   // G2–G4 gate continuations have one rejected gate and no G6 checkpoint, so
   // try that narrow source before the G7/G6 checkpoint paths.
   try {
@@ -228,7 +234,7 @@ export async function repairNarrativePromptPrompts(
     return { kind: "stale", message: "检查后来源或 G6 修复计划已变化，未启动修复；请重新检查。" };
   }
   if (plan.mode === NARRATIVE_G2_REPAIR_MODE || plan.mode === NARRATIVE_G3_REPAIR_MODE
-    || plan.mode === NARRATIVE_G4_REPAIR_MODE) {
+    || plan.mode === NARRATIVE_G4_REPAIR_MODE || plan.mode === NARRATIVE_G5_REPAIR_MODE) {
     try {
       const resumed = await continuePromptCheckpoint(scope, {
         projectId: request.projectId, expectedRunId: plan.sourceRunId,
@@ -238,7 +244,7 @@ export async function repairNarrativePromptPrompts(
       return { kind: "started", runId: resumed.runId, sourceAttempt: resumed.attempt };
     } catch (error) {
       const message = errorText(error);
-      if (/G[234]_RESUME_ALREADY_CLAIMED|G[234]_RESUME_ALREADY|G[234]_RESUME_BUSY/.test(message)) {
+      if (/G[2345]_RESUME_ALREADY_CLAIMED|G[2345]_RESUME_ALREADY|G[2345]_RESUME_BUSY/.test(message)) {
         return { kind: "busy", message: "本轮 gate 同轮续接已受理或正在执行，未重复启动；请用原回执查询。" };
       }
       throw error;

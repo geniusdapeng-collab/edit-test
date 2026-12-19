@@ -51,7 +51,8 @@ function passedProof(value: unknown, file: string, sha256: string): value is Prd
 }
 
 /** 每个 startRun 单独创建，并在 StageRunner 的每个 attempt 开始时 reset。 */
-export function createMarketingGateEvidenceGuard(input: { workDir: string; scope: ScopeBase; insightSourceSha256?: string }) {
+export function createMarketingGateEvidenceGuard(input: { workDir: string; scope: ScopeBase; insightSourceSha256?: string;
+  continuationDirectory?: string }) {
   const workDir = path.resolve(input.workDir);
   const base = { ...input.scope };
   for (const key of ["tenantId", "workspaceId", "projectId", "runId"] as const) {
@@ -63,8 +64,13 @@ export function createMarketingGateEvidenceGuard(input: { workDir: string; scope
   let bindings = new WeakMap<MarketingGateReviewEvidence, ReviewExpectation>();
   const continuation = input.insightSourceSha256;
   if (continuation !== undefined && !isHash(continuation)) fail("同轮退修来源摘要无效");
+  const continuationDirectory = input.continuationDirectory === undefined
+    ? undefined : path.resolve(input.continuationDirectory);
   const gatePath = (gate: string, target: MarketingScope): string => {
     const dir = path.join(workDir, "gates", target.projectId, `attempt-${target.attempt}`);
+    if (continuationDirectory !== undefined && gate !== "G1_DOSSIER") {
+      return path.join(continuationDirectory, gate + ".md");
+    }
     return continuation && gate !== "G1_DOSSIER"
       ? path.join(dir, "g3-continuation", continuation, gate + ".md")
       : path.join(dir, gate + ".md");

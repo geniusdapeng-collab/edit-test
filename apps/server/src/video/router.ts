@@ -63,9 +63,11 @@ import { BuiltinCharacterSelectionError } from "./builtin-character-selection.js
 import { archiveWorkDir, makeStageArchive, readProjectMeta } from "./archive-host.js";
 import { prepareProjectStart, readArchiveSummary, readPersistedPreproductionRun, resumeProject, scanStaleRunsOnStartup } from "./archive-resume.js";
 import {
-  ApprovedSourcePlanError, promptRepairCapabilityForKind, readPromptRepairPlan, repairApprovedSourcePrompts,
+  ApprovedSourcePlanError, NARRATIVE_G5_REPAIR_MODE, promptRepairCapabilityForKind, readPromptRepairPlan,
+  repairApprovedSourcePrompts,
 } from "./approved-source-plan.js";
 import { readNarrativePromptRepairPlan, repairNarrativePromptPrompts } from "./narrative-prompt-repair.js";
+import { readG5PromptRepairPlan, repairG5PromptPrompts } from "./g5-prompt-repair.js";
 import { applyRouteToMetadata, buildPipelineIntent, normalizeExplicitBriefDuration, PrdAuthorityError, routeVideoPipeline } from "@hyperreality/video-studio";
 import { routedLlmCall } from "../service/llm.js";
 import { deliveryIngestHook, mediaRouter } from "./media/index.js";
@@ -516,6 +518,10 @@ const studioRouter = router({
     .query(async ({ ctx, input }) => {
       const scope = scopeOf(ctx.identity);
       const project = await readProjectMeta(scope, input.projectId);
+      if (project?.kind === "marketing") {
+        const g5 = await readG5PromptRepairPlan(scope, input.projectId, ctx.identity.memberNo, "marketing");
+        if (g5) return g5;
+      }
       return project?.kind === "narrative"
         ? readNarrativePromptRepairPlan(scope, input.projectId, ctx.identity.memberNo)
         : readPromptRepairPlan(scope, input.projectId);
@@ -532,6 +538,13 @@ const studioRouter = router({
       try {
         const scope = scopeOf(ctx.identity);
         const project = await readProjectMeta(scope, input.projectId);
+        if (project?.kind === "marketing") {
+          const g5 = await readG5PromptRepairPlan(scope, input.projectId, ctx.identity.memberNo, "marketing");
+          if (g5?.kind === "ready" && g5.mode === NARRATIVE_G5_REPAIR_MODE) {
+            return await repairG5PromptPrompts(scope, input, ctx.identity.memberNo, "marketing");
+          }
+          return await repairApprovedSourcePrompts(scope, input, startApprovedSourceRepairRun);
+        }
         return project?.kind === "narrative"
           ? await repairNarrativePromptPrompts(scope, input, ctx.identity.memberNo)
           : await repairApprovedSourcePrompts(scope, input, startApprovedSourceRepairRun);

@@ -10,6 +10,7 @@ import { open, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { gatewayAppendOnClient } from "@workloom/base/workdata";
+import { sha256Json } from "@workloom/pipeline-control";
 import { ArchiveStore, isMarketingReportInterruption } from "@hyperreality/video-studio";
 import { memberAccessGrants } from "../service/access-authority.js";
 import { archiveWorkDir, projectRunLockKey, type ProjectLease } from "./archive-host.js";
@@ -269,7 +270,35 @@ interface StageTransition {
 type G6Rejection = Required<StageTransition>;
 type G7Rejection = Required<StageTransition> & { kind: "narrative-g7" };
 type GateRejection = Required<StageTransition> & { kind: "narrative-gate" };
-type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" }) | G7Rejection | GateRejection;
+type G5Rejection = Required<StageTransition> & { kind: "g5-portrait" };
+type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" }) | G7Rejection | GateRejection | G5Rejection;
+
+/** G5 can be retried only with the same passed predecessor gates and the
+ * source G5 decision. A second rejection is archived, never reparsed. */
+function checkG5PortraitRejection(previous: Buffer, bytes: Buffer, decisionId: string, kind: string) {
+  const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
+  const { gates, ...scope } = result.productionEvidence;
+  const { gates: old, ...origin } = source.productionEvidence ?? {};
+  const order = kind === "marketing"
+    ? ["G1_DOSSIER", "G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL", "G5_PORTRAIT"]
+    : ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL", "G5_PORTRAIT"];
+  check(isDeepStrictEqual(scope, origin) && Array.isArray(old) && old.length === order.length
+    && Array.isArray(gates) && gates.length === order.length
+    && order.every((key, i) => old[i]?.gate === key && gates[i]?.gate === key), "G5_PREDECESSOR");
+  check(old.slice(0, -1).every((gate: { approved: boolean; status: string; degraded: boolean }) =>
+    gate.approved === true && gate.status === "passed" && gate.degraded === false)
+    && old.slice(0, -1).every((gate: unknown, i: number) => isDeepStrictEqual(gates[i], gate)), "G5_PREDECESSOR");
+  const priorG5 = old[old.length - 1], g5 = gates[gates.length - 1];
+  check(priorG5.approved === false && ["failed", "blocked"].includes(String(priorG5.status))
+    && priorG5.degraded === false
+    && (priorG5.autoApproval?.evidenceDigest === decisionId
+      || (priorG5.autoApproval === undefined && sha256Json(priorG5) === decisionId)), "G5_DECISION");
+  check(g5.approved === false && ["failed", "blocked"].includes(String(g5.status)) && g5.degraded === false
+    && g5.supersedesDecisionId === decisionId, "G5_REJECTION");
+  check(!result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef && !result.marketingFactsRef
+    && !result.shotlistRef && !result.scenePolicyReportRef && !result.insightContinuation
+    && !result.promptContinuation && !result.finalContinuation && !result.narrativeGateContinuation, "G5_OUTCOME");
+}
 
 /** The gate runner verifies all external artifacts. Inside the transaction bind
  * that verdict to the bytes of the locked source, including its accepted gates. */
@@ -354,6 +383,22 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
     && evidence.projectId === input.projectId && evidence.runId === input.runId && evidence.attempt === input.attempt
     && evidence.pipelineKind === kind && Array.isArray(evidence.gates), "OUTPUT_UNVERIFIED");
   if (transition) {
+    if (transition.kind === "g5-portrait") {
+      const source = result.g5Continuation;
+      const stem = `stages/preproduction/attempt-${input.attempt}`;
+      check((kind === "narrative" || kind === "marketing") && source?.gate === "G5_PORTRAIT"
+        && source.runId === input.runId && source.stageRunId === input.stageRunId
+        && source.attempt === input.attempt && source.sourceOutputSha256 === input.expectedOutputSha256
+        && source.sourceDecisionId === transition.sourceDecisionId && transition.sourceDecisionId
+        && source.serial === 1 && source.limit === 1
+        && sha(await read(join(store.root, stem + ".input.json"))) === transition.inputSha256, "SOURCE_CHANGED");
+      check(transition.failure.errorClass && transition.failure.errorClass !== "RECEIPT_UNVERIFIED"
+        && transition.failure.errorMsg?.trim()
+        && (result.modelCallOutcomes === undefined || Array.isArray(result.modelCallOutcomes)
+          && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete")), "FAILURE_UNVERIFIED");
+      checkG5PortraitRejection(previous, bytes, transition.sourceDecisionId, kind);
+      return;
+    }
     if (transition.kind === "narrative-gate") {
       const lineage = result.narrativeGateContinuation;
       const stem = `stages/preproduction/attempt-${input.attempt}`;
@@ -486,6 +531,15 @@ export async function commitNarrativeGateContinuedStage(input: ContinuedStageCom
     && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
     && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
   return commit(input, { ...transition, kind: "narrative-gate" });
+}
+
+/** Record a verified G5-only rejection after the optional same-attempt retry. */
+export async function commitG5RejectedStage(input: ContinuedStageCommit, transition: G6Rejection) {
+  check(transition?.failure && /^[a-f0-9]{64}$/u.test(transition.inputSha256)
+    && typeof transition.sourceDecisionId === "string" && transition.sourceDecisionId.trim()
+    && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
+    && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
+  return commit(input, { ...transition, kind: "g5-portrait" });
 }
 
 /** Record a verified narrative G7 rejection; G6 and its reviewed cards must remain unchanged. */
