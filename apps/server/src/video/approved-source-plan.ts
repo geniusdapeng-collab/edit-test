@@ -29,9 +29,10 @@ import {
 type Json = Record<string, unknown>;
 export interface ApprovedSourceScope { tenantId: string; workspaceId: string }
 export const APPROVED_SOURCE_REPAIR_MODE = "approved-source-prompt-repair" as const;
+export const NARRATIVE_PROMPT_REPAIR_MODE = "narrative-g6-continue" as const;
 export const APPROVED_SOURCE_REPAIR_INPUT_SCHEMA = "workloom.approved-source-repair-input/v1" as const;
 export const APPROVED_SOURCE_ADOPTION_SCHEMA = "workloom.approved-source-adoption/v1" as const;
-export const SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES = ["marketing"] as const;
+export const SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES = ["marketing", "narrative"] as const;
 const hashPattern = /^[a-f0-9]{64}$/u;
 const sha256 = (bytes: string | Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -149,16 +150,18 @@ function immutableBody(plan: VerifiedApprovedSourcePlan): Json {
 export interface PromptRepairReady {
   kind: "ready";
   supported: true;
-  pipelineKind: "marketing";
-  supportedPipelines: typeof SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES;
-  mode: typeof APPROVED_SOURCE_REPAIR_MODE;
+  pipelineKind: "marketing" | "narrative";
+  supportedPipelines: readonly string[];
+  mode: typeof APPROVED_SOURCE_REPAIR_MODE | typeof NARRATIVE_PROMPT_REPAIR_MODE;
   projectId: string;
   expectedLatestAttempt: number;
   sourceRunId: string;
   planDigest: string;
   sourceCollectedAt: string;
-  sourceExpiresAt: string;
-  retainedGates: ["G1", "G2", "G3", "G4"];
+  sourceExpiresAt: string | null;
+  /** Narrative continuation binds the exact failed G6 output; marketing leaves this undefined. */
+  sourceOutputSha256?: string;
+  retainedGates: string[];
   retainedShotCount: number;
   authoringFields: Array<{ shotId: string; field: string; reason: string }>;
   warnings: string[];
@@ -181,7 +184,7 @@ export interface PromptRepairUnavailable {
 export type PromptRepairPlanDto = PromptRepairReady | PromptRepairUnavailable;
 export function promptRepairCapabilityForKind(pipelineKind: "marketing" | "narrative" | null) {
   return {
-    supported: pipelineKind === "marketing",
+    supported: pipelineKind === "marketing" || pipelineKind === "narrative",
     pipelineKind,
     supportedPipelines: SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
   } as const;

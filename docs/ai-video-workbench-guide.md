@@ -185,6 +185,10 @@ studio_api status "$EDIT_RUN_ROOT/studio-start.json" "$EDIT_RUN_ROOT/studio-stat
 
 已有营销前期通过 G1–G4，并留下可回读并逐项核验的提示词字段合同和 G6 诊断时，可使用独立的提示词修复入口。先保留已审需求、策划和人物图片，只为有明确缺失或冲突的字段新写内容，再实际执行当前 G5、G6、G7、最终营销事实审核及正式前期归档。普通 `studio.resume` 仍是原有恢复入口，不会自动采用这条材料承接路径。
 
+**narrative 的 G6 checkpoint 接续（同一组 tRPC 入口）**：最新 narrative preproduction attempt 失败、已经过 G2/G3/G4 且留下 `G6_PROMPT` 退修、`promptCheckpoint` 和 4 门证据时，`video.studio.promptRepairPlan` 返回 `kind:"ready"`、`pipelineKind:"narrative"`、`mode:"narrative-g6-continue"`；`retainedGates` 为 `G2/G3/G4/G6_PROMPT`，`sourceOutputSha256` 绑定退修输出。此时 `video.studio.repairPrompts` 调用既有同轮 `continuePromptCheckpoint`：**同一 run / attempt**，先重审 G6，通过后继续 G7，随后沿用既有 G8。它不重写字段（本入口 `authoringFields` 为空，不接受调用方提交字段正文），也不产生新项目或新 attempt。没有 G6 退修 checkpoint 的早期失败返回 `NARRATIVE_G6_CHECKPOINT_REQUIRED`，不得伪造断点。
+
+**G8 不重做前期**：缺审批时 `video.render.submit` 返回 `G8_HUMAN_APPROVAL_REQUIRED`，审批完成后用同一资格与 `g8ApprovalId` 重试；服务用 `recoverG8Qualification` 恢复原资格，审批只核销一次。已过期的原审批不自动续用，只有默认关闭、证据逐字节核验的 `production-review-reuse` 窄路径可复用内容决定。若需状态，读 `video.production.g8Status`；不重做 G6/G7、不换审批/资格。
+
 产品生成工作室在当前项目没有正式服务镜头时显示「从失败处接着修」。先点「检查能否接着修」：这一步只读取材料，显示可以保留的镜头、问题字段、原始资料有效期或无法沿用的具体原因。只有再点「修复提示词并重新审核」才调用已配置的 AI。运行中刷新的是同一修复；启动回执丢失时，「接回同一修复请求」继续使用原计划摘要与尝试编号，不创建第二轮。修复完成而镜头列表读取失败时，只刷新该轮列表，不重新调用模型。
 
 Codex、Qoder 和其他已接入的新 Agent 优先调用 `edit.video.workflow.repair_plan`，输入 `{projectId}`，从返回的 `plan` 中读取实际 `kind`、`expectedLatestAttempt` 和 `planDigest`。只有 `kind:"ready"` 且本次文字修复已授权时，才用 `edit.video.workflow.repair` 提交 `{projectId, expectedLatestAttempt, planDigest, idempotencyKey, authorization:{textGeneration:true}}`。保留该修复返回的 `jobId`，后续用同一 `edit.video.workflow.status` 回读，不另建新任务。服务完成修复后，适配器核验当前归档和正式镜头，保存同 job 的原生交接；当前资格、媒体预算和本次媒体授权齐备时，可用同一 `edit.video.workflow.continue` 与 `authorization:{mediaGeneration:true}` 正式接续 Film。修复 job 与普通 start job 使用同一状态/接续入口，不要求工作台手造片单或转换回执。

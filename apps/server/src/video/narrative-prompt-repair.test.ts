@@ -1,0 +1,77 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  rows: vi.fn(), prepare: vi.fn(), continue: vi.fn(),
+}));
+vi.mock("./archive-host.js", async original => ({ ...(await original() as object), scopedRows: mocks.rows }));
+vi.mock("./g6-resume-runner.js", () => ({ prepareG6Resume: mocks.prepare }));
+vi.mock("./studio-worker.js", () => ({ continuePromptCheckpoint: mocks.continue }));
+
+import { readNarrativePromptRepairPlan, repairNarrativePromptPrompts } from "./narrative-prompt-repair.js";
+
+const scope = { tenantId: "tenant-narrative-repair", workspaceId: "ws-narrative-repair" };
+const projectId = "VID-narrative-repair";
+const runId = "RUN-12345678";
+const sha = "b".repeat(64), checkpointSha = "c".repeat(64);
+function context() {
+  return {
+    projectId, runId, attempt: 3, shots: [{}, {}, {}],
+    gates: [
+      { gate: "G2_THEME" }, { gate: "G3_INSIGHT" }, { gate: "G4_PRD" },
+      { gate: "G6_PROMPT", decisionId: "decision-g6", promptCheckpoint: { sha256: checkpointSha, shotCount: 3 } },
+    ],
+    failure: { outputSha256: sha }, lease: { release: vi.fn(async () => undefined) },
+  } as never;
+}
+function row() {
+  return { id: "stage-run", attempt: 3, run_id: runId, status: "failed", error_class: "GATE_REJECTED",
+    output_sha256: sha, finished_at: "2026-12-19T15:00:00.000Z" };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.rows.mockResolvedValue([row()]);
+  mocks.continue.mockResolvedValue({ kind: "resumed", runId, attempt: 3, stage: "preproduction" });
+});
+
+describe("narrative prompt repair uses the verified G6 checkpoint", () => {
+  it("returns a ready same-round plan and releases the project lease", async () => {
+    const ctx = context();
+    mocks.prepare.mockResolvedValueOnce(ctx);
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "ready", pipelineKind: "narrative", mode: "narrative-g6-continue",
+      projectId, expectedLatestAttempt: 3, sourceRunId: runId, sourceOutputSha256: sha,
+      retainedGates: ["G2", "G3", "G4", "G6_PROMPT"], retainedShotCount: 3 });
+    expect(mocks.prepare).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
+    expect((ctx as unknown as { lease: { release: ReturnType<typeof vi.fn> } }).lease.release)
+      .toHaveBeenCalledTimes(1);
+  });
+
+  it("continues the same run and attempt, never a new attempt or project", async () => {
+    mocks.prepare.mockResolvedValue(context());
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    if (plan.kind !== "ready") throw new Error("expected ready plan");
+    const result = await repairNarrativePromptPrompts(scope, { projectId,
+      expectedLatestAttempt: plan.expectedLatestAttempt, planDigest: plan.planDigest }, "MEM-01");
+    expect(result).toEqual({ kind: "started", runId, sourceAttempt: 3 });
+    expect(mocks.continue).toHaveBeenCalledWith(scope, { projectId, expectedRunId: runId,
+      expectedAttempt: 3, operatorId: "MEM-01", expectedOutputSha256: sha });
+  });
+
+  it("refuses a stale plan digest without dispatching continuation", async () => {
+    mocks.prepare.mockResolvedValue(context());
+    const result = await repairNarrativePromptPrompts(scope, { projectId,
+      expectedLatestAttempt: 3, planDigest: "d".repeat(64) }, "MEM-01");
+    expect(result).toMatchObject({ kind: "stale" });
+    expect(mocks.continue).not.toHaveBeenCalled();
+  });
+
+  it("reports an early narrative failure as unavailable when no G6 checkpoint exists", async () => {
+    mocks.prepare.mockRejectedValueOnce(new Error("G6_RESUME_GATES"));
+    const plan = await readNarrativePromptRepairPlan(scope, projectId, "MEM-01");
+    expect(plan).toMatchObject({ kind: "unavailable", pipelineKind: "narrative",
+      code: "NARRATIVE_G6_CHECKPOINT_REQUIRED" });
+    expect(plan.kind === "unavailable" ? plan.message : "").toContain("G6_RESUME_GATES");
+  });
+});

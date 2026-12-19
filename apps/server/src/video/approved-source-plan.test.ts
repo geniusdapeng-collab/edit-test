@@ -57,19 +57,18 @@ beforeEach(async () => {
 });
 
 describe("prompt repair pipeline capability", () => {
-  it("exposes the capability only for marketing projects", () => {
+  it("exposes the capability for marketing and narrative projects", () => {
     expect(promptRepairCapabilityForKind("marketing")).toEqual({
       supported: true,
       pipelineKind: "marketing",
-      supportedPipelines: ["marketing"],
+      supportedPipelines: ["marketing", "narrative"],
     });
-    for (const kind of ["narrative", null] as const) {
-      expect(promptRepairCapabilityForKind(kind)).toEqual({
-        supported: false,
-        pipelineKind: kind,
-        supportedPipelines: ["marketing"],
-      });
-    }
+    expect(promptRepairCapabilityForKind("narrative")).toEqual({
+      supported: true, pipelineKind: "narrative", supportedPipelines: ["marketing", "narrative"],
+    });
+    expect(promptRepairCapabilityForKind(null)).toEqual({
+      supported: false, pipelineKind: null, supportedPipelines: ["marketing", "narrative"],
+    });
   });
 });
 afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); await rm(workDir, { recursive: true, force: true }); });

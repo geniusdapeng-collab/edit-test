@@ -65,6 +65,7 @@ import { prepareProjectStart, readArchiveSummary, readPersistedPreproductionRun,
 import {
   ApprovedSourcePlanError, promptRepairCapabilityForKind, readPromptRepairPlan, repairApprovedSourcePrompts,
 } from "./approved-source-plan.js";
+import { readNarrativePromptRepairPlan, repairNarrativePromptPrompts } from "./narrative-prompt-repair.js";
 import { applyRouteToMetadata, buildPipelineIntent, normalizeExplicitBriefDuration, PrdAuthorityError, routeVideoPipeline } from "@hyperreality/video-studio";
 import { routedLlmCall } from "../service/llm.js";
 import { deliveryIngestHook, mediaRouter } from "./media/index.js";
@@ -501,7 +502,7 @@ const studioRouter = router({
   /** Read-only effective policy projection for authenticated backend clients. */
   policy: protectedProcedure.query(() => effectiveVideoPolicy(process.env)),
 
-  /** Marketing is the only pipeline with the source-bound field repair worker today. */
+  /** Marketing has the source-bound field worker; narrative uses the G6 checkpoint continuation. */
   promptRepairCapability: protectedProcedure
     .input(z.object({ projectId: z.string().min(1).max(200) }).strict())
     .query(async ({ ctx, input }) => {
@@ -512,7 +513,13 @@ const studioRouter = router({
   /** Read-only source/field plan. This query never dispatches an AI request. */
   promptRepairPlan: protectedProcedure
     .input(z.object({ projectId: z.string().min(1).max(200) }).strict())
-    .query(({ ctx, input }) => readPromptRepairPlan(scopeOf(ctx.identity), input.projectId)),
+    .query(async ({ ctx, input }) => {
+      const scope = scopeOf(ctx.identity);
+      const project = await readProjectMeta(scope, input.projectId);
+      return project?.kind === "narrative"
+        ? readNarrativePromptRepairPlan(scope, input.projectId, ctx.identity.memberNo)
+        : readPromptRepairPlan(scope, input.projectId);
+    }),
 
   /** Explicit text repair; the digest identifies one durable operation across retries. */
   repairPrompts: writeProcedure
@@ -522,7 +529,13 @@ const studioRouter = router({
       planDigest: z.string().regex(/^[a-f0-9]{64}$/u),
     }).strict())
     .mutation(async ({ ctx, input }) => {
-      try { return await repairApprovedSourcePrompts(scopeOf(ctx.identity), input, startApprovedSourceRepairRun); }
+      try {
+        const scope = scopeOf(ctx.identity);
+        const project = await readProjectMeta(scope, input.projectId);
+        return project?.kind === "narrative"
+          ? await repairNarrativePromptPrompts(scope, input, ctx.identity.memberNo)
+          : await repairApprovedSourcePrompts(scope, input, startApprovedSourceRepairRun);
+      }
       catch (error) { preproductionRethrow(error); }
     }),
 
