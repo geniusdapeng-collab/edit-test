@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { verifiedResumeRequest } from "./archive-resume.js";
 
 const VERSION = "workloom.g6-checkpoint/v1" as const;
+const REVIEWED_VERSION = "workloom.g6-reviewed-checkpoint/v1" as const;
 type Row = Record<string, unknown>;
 export interface G6CheckpointScope {
   tenantId: string;
@@ -22,6 +23,17 @@ export interface G6CheckpointReceipt {
   sha256: string;
   inputSha256: string;
   shotCount: number;
+}
+/** The G6-approved package. Unlike `g6-checkpoint.json`, this is written
+ * after the G6 reviewer may have repaired fields, and is bound to the passed
+ * gate decision; G7 continuation may use only this reviewed draft. */
+export interface G6ReviewedCheckpointReceipt {
+  schemaVersion: typeof REVIEWED_VERSION;
+  path: string;
+  sha256: string;
+  inputSha256: string;
+  shotCount: number;
+  g6DecisionId: string;
 }
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
@@ -128,5 +140,78 @@ export function readG6Checkpoint(input: G6CheckpointScope & { inputSha256: strin
   requireCheckpoint(isDeepStrictEqual(identity, stored) && shots.length === ref.shotCount, "BINDING");
   const checkpoint: G6CheckpointReceipt = { schemaVersion: VERSION, path, sha256,
     inputSha256: identity.inputSha256, shotCount: shots.length };
+  return { checkpoint, shots };
+}
+
+/**
+ * The reviewed checkpoint is still a draft, not an approval. It exists so a
+ * later G7-only review never has to call the G6 reviewer again after a field
+ * repair. The passed G6 gate proof and its signed auto-approval receipt are
+ * the authority; this file only preserves the cards that decision approved.
+ */
+function reviewedContext(input: G6CheckpointScope & {
+  g6DecisionId: string;
+  promptContractSha256: string;
+  autoApprovalEvidenceDigest: string;
+  g6ReportSha256: string;
+}) {
+  const { tenantId, workspaceId, projectId, runId, attempt, workDir, manifest,
+    g6DecisionId, promptContractSha256, autoApprovalEvidenceDigest, g6ReportSha256 } = input;
+  requireCheckpoint(component(g6DecisionId)
+    && [promptContractSha256, autoApprovalEvidenceDigest, g6ReportSha256]
+      .every(value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value)), "REVIEWED_SCOPE");
+  const base = context({ tenantId, workspaceId, projectId, runId, attempt, workDir, manifest });
+  const path = join(workDir, "gates", projectId, "attempt-" + attempt, "g6-reviewed", g6DecisionId + ".json");
+  const identity = { ...base.identity, schemaVersion: REVIEWED_VERSION, g6DecisionId,
+    promptContractSha256, autoApprovalEvidenceDigest, g6ReportSha256 };
+  return { path, identity };
+}
+
+/** Called only after the G6 gate passed and its reviewed cards are final. */
+export function saveG6ReviewedCheckpoint(input: G6CheckpointScope & {
+  shots: readonly Row[];
+  g6DecisionId: string;
+  promptContractSha256: string;
+  autoApprovalEvidenceDigest: string;
+  g6ReportSha256: string;
+}): G6ReviewedCheckpointReceipt {
+  const { path, identity } = reviewedContext(input);
+  checkShots(input.shots);
+  const bytes = Buffer.from(JSON.stringify({ ...identity, shots: input.shots }, (_key, value: unknown) => {
+    requireCheckpoint(typeof value !== "function" && typeof value !== "symbol"
+      && (typeof value !== "number" || Number.isFinite(value)), "REVIEWED_UNSERIALIZABLE");
+    return value;
+  }));
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  requireCheckpoint(realpathSync(dirname(path)) === dirname(path), "REVIEWED_PATH");
+  publish(path, bytes);
+  return { schemaVersion: REVIEWED_VERSION, path, sha256: digest(bytes), inputSha256: identity.inputSha256,
+    shotCount: input.shots.length, g6DecisionId: input.g6DecisionId };
+}
+
+/** Both the receipt in the passed gate proof and its source ledger digests are required. */
+export function readG6ReviewedCheckpoint(input: G6CheckpointScope & {
+  inputSha256: string;
+  checkpoint: unknown;
+  g6DecisionId: string;
+  promptContractSha256: string;
+  autoApprovalEvidenceDigest: string;
+  g6ReportSha256: string;
+}) {
+  const { path, identity } = reviewedContext(input);
+  const ref = input.checkpoint;
+  requireCheckpoint(record(ref) && ref.schemaVersion === REVIEWED_VERSION && ref.path === path
+    && ref.inputSha256 === input.inputSha256 && input.inputSha256 === identity.inputSha256
+    && ref.g6DecisionId === input.g6DecisionId, "REVIEWED_BINDING");
+  const bytes = readPrivateFile(path);
+  const sha256 = digest(bytes);
+  requireCheckpoint(sha256 === ref.sha256, "REVIEWED_SHA256");
+  const data: unknown = JSON.parse(bytes.toString("utf8"));
+  requireCheckpoint(record(data), "REVIEWED_FORMAT");
+  const { shots, ...stored } = data;
+  checkShots(shots);
+  requireCheckpoint(isDeepStrictEqual(identity, stored) && shots.length === ref.shotCount, "REVIEWED_BINDING");
+  const checkpoint: G6ReviewedCheckpointReceipt = { schemaVersion: REVIEWED_VERSION, path, sha256,
+    inputSha256: identity.inputSha256, shotCount: shots.length, g6DecisionId: input.g6DecisionId };
   return { checkpoint, shots };
 }

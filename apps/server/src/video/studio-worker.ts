@@ -60,13 +60,14 @@ import {
   type StudioPortraitConfig,
 } from "@hyperreality/video-studio";
 import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
-import { saveG6Checkpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
+import { saveG6Checkpoint, saveG6ReviewedCheckpoint, type G6CheckpointReceipt } from "./g6-checkpoint.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
+import { prepareG7Resume, type G7ResumeContext } from "./g7-resume-runner.js";
 import { nativeArtifacts, prepareG3Resume, saveMarketingG4Approval, type G3ResumeContext } from "./g3-resume-runner.js";
 import { verifyMarketingPortraitResume } from "./marketing-portrait-resume.js";
 import { regionalSourceContext, regionalSourceNote } from "./g3-regional-source.js";
 import { composeG3Repair, interruptedMarketingGate, individualCheckStatus } from "./g3-repair.js";
-import { reviewRecoveredPackage } from "./g6-resume-review.js";
+import { reviewRecoveredFinalPackage, reviewRecoveredPackage } from "./g6-resume-review.js";
 import { awaitSceneManifest, sceneInbox } from "@hyperreality/video-studio";
 import { attachSceneBindings, sceneManifest } from "./scene-binding.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
@@ -142,6 +143,10 @@ const TOTAL_DEADLINE_MS = Number(process.env.VM_TOTAL_DEADLINE_MS ?? 3_600_000);
  * pending_review；统一由版本化系统策略输出 passed/repair/blocked。
  */
 const PRODUCER_MODE: ProducerMode = producerModeFromEnv();
+
+function isG7ResumeCheckpoint(value: G6ResumeContext | G3ResumeContext | G7ResumeContext | undefined): value is G7ResumeContext {
+  return Boolean(value && !("kind" in value) && (value as G7ResumeContext).resumeGate === "G7_FINAL");
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** 仓库根（apps/server/src/video → 上溯四级）：参考图相对路径按此解析 */
@@ -889,9 +894,36 @@ export async function continuePromptCheckpoint(scope: Scope, input: {
   }
 }
 
-function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease, checkpoint?: G6ResumeContext | G3ResumeContext): string {
+/** Re-enter G7 only, reusing the passed G6 contract and its reviewed cards. */
+export async function continueG7Review(scope: Scope, input: {
+  projectId: string; expectedRunId: string; expectedAttempt: number; operatorId: string; expectedOutputSha256?: string;
+}) {
+  const project = await readProjectMeta(scope, input.projectId);
+  if (!project) throw new Error("PREPRODUCTION_PROJECT_NOT_FOUND");
+  if (project.kind !== "narrative") throw new Error("G7_RESUME_PIPELINE_REQUIRED");
+  const checkpoint = await prepareG7Resume(scope, input);
+  try {
+    if (checkpoint.projectId !== input.projectId || checkpoint.lease.projectId !== input.projectId
+      || checkpoint.runId !== input.expectedRunId || checkpoint.attempt !== input.expectedAttempt) {
+      throw new Error("G7_RESUME_BINDING_CHANGED");
+    }
+    if (input.expectedOutputSha256 !== undefined && checkpoint.failure.outputSha256 !== input.expectedOutputSha256) {
+      throw new Error("G7_RESUME_SOURCE_UNBOUND");
+    }
+    const runId = startRunWithLease(scope, { ...checkpoint.request, projectId: input.projectId }, checkpoint.lease, checkpoint);
+    return { kind: "resumed" as const, runId, attempt: checkpoint.attempt, stage: "preproduction" as const };
+  } catch (error) {
+    try { await checkpoint.lease.release(); }
+    catch (releaseError) { throw new AggregateError([error, releaseError], "G7_RESUME_RELEASE_FAILED"); }
+    throw error;
+  }
+}
+
+function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: ProjectLease,
+  checkpoint?: G6ResumeContext | G3ResumeContext | G7ResumeContext): string {
   const controls = input.metadata?.shotControlPlan === undefined ? undefined : validControlPlan(input.metadata.shotControlPlan);
   const insight = checkpoint && "kind" in checkpoint ? checkpoint : undefined;
+  const g7Resume = isG7ResumeCheckpoint(checkpoint) ? checkpoint : undefined;
   let background: string | undefined;
   const resumeRequest = {
     intent: input.intent,
@@ -950,7 +982,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   const inbox = sceneInbox(process.env);
   let scenePin = inbox && !checkpoint ? undefined : sceneManifest(process.env);
   if (checkpoint && checkpoint.gates.at(-1)?.sceneArchiveSha256 !== scenePin?.sha256) {
-    throw new Error("G6_RESUME_SCENE_CHANGED");
+    throw new Error(g7Resume ? "G7_RESUME_SCENE_CHANGED" : "G6_RESUME_SCENE_CHANGED");
   }
   // Persist only a requirement marker in the hashed restart snapshot, never a private path or grant.
   const sceneRequirement = inbox ? "inbox" : scenePin?.sha256;
@@ -978,7 +1010,9 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   if (checkpoint && !insight && (!realArchive || input.isMarketing || effectivePolicy.promptContract !== "enforce"
     || PRODUCER_MODE !== "review" || !systemAutoApprovalEnabled() || process.env.HR_PRODUCER_FALLBACK_APPROVE === "1"
     || checkpoint.projectId !== input.projectId || heldLease !== checkpoint.lease
-    || contractModelFor(runInput.metadata).id !== "happywan")) throw new Error("G6_RESUME_CONFIGURATION_CHANGED");
+    || contractModelFor(runInput.metadata).id !== "happywan")) {
+    throw new Error(g7Resume ? "G7_RESUME_CONFIGURATION_CHANGED" : "G6_RESUME_CONFIGURATION_CHANGED");
+  }
   const configured = WorkloomLLMEngine.fromEnv();
   if (!configured) {
     throw new StudioWorkerError(
@@ -1773,7 +1807,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       } finally {
         autoClient.release();
       }
-      gateProofs.set(gate, { ...(producerVerdict ?? {}),
+      const gateProof: Record<string, unknown> = { ...(producerVerdict ?? {}),
         gate, approved, status: approved
           ? producerVerdict?.status === "not_applicable" ? "not_applicable" : "passed"
           : auto.outcome === "blocked" ? "blocked" : "failed",
@@ -1785,6 +1819,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
         ...(controls && gate === "G4_PRD" && approved ? {controlPlanSha256: sha256Json(controls)} : {}),
         ...(receipt ? {controlReceiptSha256: sha256Json(receipt)} : {}),
         ...(scenePin && (gate === "G6_PROMPT" || gate === "G7_FINAL") ? { sceneArchiveSha256: scenePin.sha256 } : {}),
+        ...(g7Resume && gate === "G7_FINAL" ? { finalReviewResume: {
+          serial: g7Resume.resumeSerial, limit: g7Resume.resumeLimit,
+          sourceOutputSha256: g7Resume.failure.outputSha256, sourceDecisionId: g7Resume.failure.decisionId,
+        } } : {}),
         ...(gate === "G6_PROMPT" && promptQualityForGate ? {
           ...(promptCheckpoint ? { promptCheckpoint } : {}),
           ...(checkpoint && (!insight || insight.resumeGate === gate) ? { supersedesDecisionId: checkpoint.failure.decisionId } : {}),
@@ -1812,7 +1850,24 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           promptContract: gateProofs.get("G6_PROMPT")?.promptContract ?? null,
         } : {}),
         ...(approved && producerVerdict?.suggestions.length ? { advisories: producerVerdict.suggestions } : {}),
-        ...(producerVerdict?.status === "not_applicable" ? { basis: producerVerdict.reason } : {}) });
+        ...(producerVerdict?.status === "not_applicable" ? { basis: producerVerdict.reason } : {}) };
+      gateProofs.set(gate, gateProof);
+      if (gate === "G6_PROMPT" && approved && promptCheckpoint && promptQualityForGate
+        && structuredPromptPackage && archiveCopies) {
+        // G6 may have repaired fields in place. Pin the reviewed cards to this
+        // passed gate (not merely to the pre-review g6-checkpoint); a later G7
+        // rejection can then re-review only G7 against exactly what G6 approved.
+        gateProof.promptReviewedCheckpoint = saveG6ReviewedCheckpoint({
+          tenantId: scope.tenantId, workspaceId: scope.workspaceId,
+          projectId: input.projectId, runId: entry.runId, attempt: stageRef.attempt,
+          workDir: runWorkDir, manifest: archiveCopies.manifest,
+          shots: structuredPromptPackage,
+          g6DecisionId: promptQualityForGate.decision.id,
+          promptContractSha256: sha256Json(gateProof.promptContract),
+          autoApprovalEvidenceDigest: auto.receipt.evidenceDigest,
+          g6ReportSha256: auto.receipt.artifactSha256,
+        });
+      }
       return {
         approved,
         reason: `${auto.outcome}(${req.gate} · ${auto.receipt.policyId}@${auto.receipt.policyVersion})：`
@@ -1899,7 +1954,8 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
       });
       await archive.appendJsonl("events.jsonl", {
         kind: checkpoint ? "run.continued" : "run.started", runId: entry.runId, pipelineKind,
-        ...(checkpoint ? { gate: insight?.resumeGate ?? "G6_PROMPT", attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256 } : {}),
+        ...(checkpoint ? { gate: insight?.resumeGate ?? g7Resume?.resumeGate ?? "G6_PROMPT",
+          attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256 } : {}),
         threadId: projectMeta.threadId, intent: input.intent.slice(0, 200),
         scenePolicy: selectedScenePolicy.decision,
       });
@@ -1975,6 +2031,22 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                 shadowObserver?.observeGate(String(proof.gate) as GateKey);
               }
               if (index !== expected.length) throw new Error("G3_RESUME_PREDECESSORS");
+            } else if (g7Resume) {
+              const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT"];
+              if (ctx.attempt !== g7Resume.attempt || g7Resume.gates.length !== 5
+                || !order.every((key, i) => g7Resume.gates[i]?.gate === key)
+                || g7Resume.gates[4]?.gate !== "G7_FINAL") throw new Error("G7_RESUME_PREDECESSORS");
+              for (const key of order) {
+                const proof = g7Resume.gates.find(item => item.gate === key);
+                if (!proof || proof.approved !== true) throw new Error("G7_RESUME_PREDECESSORS");
+                gateProofs.set(key, proof);
+              }
+              if (gateProofs.size !== 4 || canonicalRenderJson(gateProofs.get("G6_PROMPT")) !== canonicalRenderJson(g7Resume.g6)) {
+                throw new Error("G7_RESUME_PREDECESSORS");
+              }
+              // G6 is never re-run. Restore the approved quality view it left
+              // behind so the existing handoff checks can read the same contract.
+              promptQualityRef.current = g7Resume.promptQuality;
             } else if (checkpoint) {
               for (const proof of checkpoint.gates) {
                 if (["G2_THEME", "G3_INSIGHT", "G4_PRD"].includes(String(proof.gate))) gateProofs.set(String(proof.gate), proof);
@@ -2073,8 +2145,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
              * vendor 的提示词/分镜必须按本次选中的知识条目生成；G1 营销事实仍取自原始 input。
              */
             let localGate: ReturnType<typeof interruptedMarketingGate>;
-            const r: Awaited<ReturnType<VideoStudio["runPreproduction"]>> = checkpoint && !("kind" in checkpoint)
-              ? await reviewRecoveredPackage(checkpoint, onApproval)
+            const r: Awaited<ReturnType<VideoStudio["runPreproduction"]>> = g7Resume
+              ? await reviewRecoveredFinalPackage(g7Resume, onApproval)
+              : checkpoint && !("kind" in checkpoint)
+              ? await reviewRecoveredPackage(checkpoint as G6ResumeContext, onApproval)
               : studio ? await studio.runPreproduction(runInput).catch((error: unknown) => {
                 if (!insight && !marketingArchiveDirectory) throw error;
                 localGate = interruptedMarketingGate(error, gateProofs, startedReviews, projectionFailure);
@@ -2369,9 +2443,14 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
                 success: r.success,
                 stageEvents: structuredClone(stageEvents),
                 ...(projection ? { controlReceiptSha256: sha256Json(projection) } : {}),
-                ...(checkpoint ? { [insight ? "insightContinuation" : "promptContinuation"]: { runId: checkpoint.runId, stageRunId: checkpoint.stageRunId,
-                  attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256,
-                  sourceDecisionId: checkpoint.failure.decisionId } } : {}),
+                ...(g7Resume ? { finalContinuation: { gate: "G7_FINAL", runId: g7Resume.runId,
+                  stageRunId: g7Resume.stageRunId, attempt: g7Resume.attempt,
+                  sourceOutputSha256: g7Resume.failure.outputSha256,
+                  sourceDecisionId: g7Resume.failure.decisionId,
+                  serial: g7Resume.resumeSerial, limit: g7Resume.resumeLimit } }
+                  : checkpoint ? { [insight ? "insightContinuation" : "promptContinuation"]: { runId: checkpoint.runId, stageRunId: checkpoint.stageRunId,
+                    attempt: checkpoint.attempt, sourceOutputSha256: checkpoint.failure.outputSha256,
+                    sourceDecisionId: checkpoint.failure.decisionId } } : {}),
                 ...(narrativeDraft ? { narrativeRevision: {
                   sourceAttempt: narrativeDraft.sourceAttempt, sourceRunId: narrativeDraft.runId,
                   sourceStageRunId: narrativeDraft.sourceStageRunId, sourceOutputSha256: narrativeDraft.sourceOutputSha256,

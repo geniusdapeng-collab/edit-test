@@ -91,7 +91,7 @@ const actions = new Map([
   ["G2_THEME", "theme.confirm"], ["G3_INSIGHT", "insight.confirm"], ["G4_PRD", "prd.confirm"],
   ["G6_PROMPT", "prompt.confirm"], ["G7_FINAL", "preproduction.finalize"],
 ]);
-async function verifyGate(gate: Row, dir: string, workDir: string, rejected = false) {
+export async function verifyGate(gate: Row, dir: string, workDir: string, rejected = false) {
   const key = gate.gate;
   check(typeof key === "string" && actions.has(key) && gate.degraded === false
     && gate.approved === !rejected && (rejected ? ["failed", "blocked"].includes(String(gate.status)) : gate.status === "passed"),
@@ -124,7 +124,7 @@ async function verifyGate(gate: Row, dir: string, workDir: string, rejected = fa
 type Binding = Omit<CurrentCardsInput, "outputBytes" | "outputSha256" | "source"> & { gateDir: string; stageRunId: string };
 type Review = { source: G6ReviewSource; output: Row; gates: Row[] };
 
-function verifyCalls(output: Row) {
+export function verifyCalls(output: Row) {
   check(!output.receiptUnverified && (output.modelCallOutcomes === undefined
     || (Array.isArray(output.modelCallOutcomes)
       && output.modelCallOutcomes.every(call => row(call).dispatchOutcome === "verified-complete"))), "RECONCILE_REQUIRED");
