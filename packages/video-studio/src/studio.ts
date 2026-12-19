@@ -76,6 +76,7 @@ import {
 } from "./vendor-compat.js";
 import { AUDIO_DISCIPLINE_CLAUSE, AUDIO_NEGATIVE_TERMS } from "./shot-spec.js";
 import { loadDurationRules } from "./duration-rules.js";
+import { applyNarrativeMotionV2, assertCoolMotionV2, type NarrativeMotionV2Application } from "./motion-v2/adapter.js";
 
 /** vendor 引擎暴露的最小结构（HyperrealitySystem 实例方法） */
 interface HyperrealitySystemLike {
@@ -443,6 +444,7 @@ export class VideoStudio {
     };
 
     let themeReviewStarted = false;
+    let narrativeMotionV2: NarrativeMotionV2Application | null = null;
     const handler: ConfirmationHandler = async (req) => {
       const gate = resolveGate(req.type);
       if (resume) {
@@ -470,6 +472,9 @@ export class VideoStudio {
       }
       if (!silent && (gate === "G6_PROMPT" || gate === "G7_FINAL")) {
         assertSpeechPackage(req.structured, speechDirection, gate, reviewedSilence);
+      }
+      if (narrativeMotionV2 && (gate === "G6_PROMPT" || gate === "G7_FINAL") && Array.isArray(req.structured)) {
+        assertCoolMotionV2(req.structured as Record<string, unknown>[]);
       }
       const normalizedPrompt = input.isMarketing && gate === "G6_PROMPT"
         ? normalizeMarketingPromptText(req.content, promptOptions)
@@ -831,8 +836,41 @@ export class VideoStudio {
             }
             const placedPortraitReferences = realPortraits && index
               ? realPortraits.bind(prompts, index) : bindApprovedPrdPortraitSelection(prompts);
+            if (!input.isMarketing && brief.motion !== undefined) {
+              const productionEngine = (this as unknown as {
+                productionEngine?: {
+                  assemblePromptFromFields?: (shot: Record<string, unknown>, fields: Record<string, unknown>, ratio: string) => string;
+                };
+              }).productionEngine;
+              if (!productionEngine || typeof productionEngine.assemblePromptFromFields !== "function") {
+                throw new Error("MOTION_V2_ASSEMBLER_UNAVAILABLE: 缺少原生提示词重组器");
+              }
+              const ratio = typeof brief.aspectRatio === "string" ? brief.aspectRatio
+                : typeof promptOptions.aspectRatio === "string" ? promptOptions.aspectRatio : "16:9";
+              const applied = applyNarrativeMotionV2(prompts, {
+                brief, intent: input.intent,
+                assemble: (shot, fields) => Reflect.apply(productionEngine.assemblePromptFromFields!, productionEngine,
+                  [shot, fields, typeof shot.ratio === "string" ? shot.ratio : ratio]),
+              });
+              if (applied) {
+                narrativeMotionV2 = applied;
+                for (const shot of prompts) {
+                  if (typeof shot.prompt === "string" && shot.promptCharCount !== undefined) shot.promptCharCount = shot.prompt.length;
+                }
+                log(`[studio] 酷炫运镜 v2：cool ${applied.policy.count}/${applied.policy.total}`
+                  + `（最低 ${applied.policy.minimum}，${Math.round(applied.policy.share * 100)}%），`
+                  + applied.shots.map(shot => shot.shotId + ":" + shot.motionId + (shot.cool ? "*" : "")).join(" "));
+              }
+            }
+            const motionReport = narrativeMotionV2
+              ? `\n\n## 酷炫运镜 v2 硬约束（edit-test）\n\n本片必须满足：至少 max(1, ceil(镜头数×30%)) 个镜头使用 cool 运镜。`
+                + `\n本片 ${narrativeMotionV2.policy.count}/${narrativeMotionV2.policy.total} cool（最低 ${narrativeMotionV2.policy.minimum}，`
+                + `${Math.round(narrativeMotionV2.policy.share * 100)}%），摘要 ${narrativeMotionV2.digest}。\n`
+                + narrativeMotionV2.shots.map(shot => `${shot.shotId} ${shot.motionId} ${shot.name} ${shot.cool ? "cool" : "basic"}`).join("\n") + "\n"
+              : "";
             const report = this._generatePromptsReport!(prompts)
-              + (placedPortraitReferences ? `\n\n## ${realPortraits ? "本次授权的真人" : "本次 G4 批准的"}定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "");
+              + (placedPortraitReferences ? `\n\n## ${realPortraits ? "本次授权的真人" : "本次 G4 批准的"}定妆参考绑定（等待 G6 读取当前文件）\n\n${JSON.stringify(placedPortraitReferences)}\n` : "")
+              + motionReport;
             const verdict = await handler({
               type: "prompt",
               content: report,

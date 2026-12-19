@@ -82,6 +82,16 @@ export * from "./prompt-redlines.js";
 export * from "./first-pass.js";
 export * from "./dialogue-contract.js";
 export * from "./plausibility-review.js";
+export {
+  COOL_MOTION_IDS, COOL_MIN_SHARE, MOTION_BY_ID, MOTION_LIBRARY, motionSpec,
+} from "./motion-v2/library.js";
+export {
+  MOTION_FPS, planAdvancedMotion, coolQuota, validateAdvancedMotion,
+} from "./motion-v2/planner.js";
+export {
+  applyNarrativeMotionV2, assertCoolMotionV2, NARRATIVE_MOTION_V2_LIBRARY_VERSION,
+  type NarrativeMotionV2Application,
+} from "./motion-v2/adapter.js";
 
 /** 成功渲染素材默认接收，不按后置品质裁决重复付费。 */
 export * from "./rendered-shot-acceptance.js";
