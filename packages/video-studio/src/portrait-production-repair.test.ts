@@ -217,17 +217,34 @@ describe("native portrait fusion", () => {
     }
   });
 
-  it.each(["four", "unknown", "duplicate", "extra", "wrong", "rewrite", "still-short"])(
+  it.each(["four", "unknown", "duplicate", "wrong", "still-short"])(
     "stops before another shot on %s", async kind => {
       const f = fusion((text, i) => {
         if (i === 1) return kind === "four" ? { ...filled(text), audio: "", timeline: "", scene: "", props: "" }
           : kind === "unknown" ? " " : { ...filled(text), timeline: "短" };
-        if (kind === "extra") return { shotId, fields: { timeline: "短", camera: "别的" } };
         if (kind === "wrong") return { shotId: "other", fields: { timeline: "短" } };
-        if (kind === "rewrite" && i === 3) return { shotId, fields: { timeline: "新".repeat(201), scene: "改写" } };
         return { shotId, fields: { timeline: "短" } };
       }, kind === "duplicate");
       await expect(f.run(true)).rejects.toThrow("FUSION_");
-      expect(f.prompts).toHaveLength(["four", "unknown"].includes(kind) ? 1 : ["rewrite", "still-short"].includes(kind) ? 3 : 2);
+      expect(f.prompts).toHaveLength(["four", "unknown"].includes(kind) ? 1 : kind === "still-short" ? 3 : 2);
     });
+
+  it("does not apply an unrequested field rewrite from a directed fill", async () => {
+    const timeline = "纸船随波纹漂浮。".repeat(30);
+    const f = fusion((text, i) => i === 1 ? { ...filled(text), timeline: "短" }
+      : { shotId, fields: { timeline, scene: "改写后的场景" } });
+    const result = await f.run();
+    expect(result.shots[0].fields.timeline).toBe(timeline);
+    expect(result.shots[0].fields.scene).not.toBe("改写后的场景");
+  });
+
+  it("ignores a harmless extra key in a directed fill and keeps the requested field", async () => {
+    const timeline = "纸船随波纹漂浮。".repeat(30);
+    const f = fusion((text, i) => i === 1 ? { ...filled(text), timeline: "短" }
+      : { shotId, fields: { timeline, unexpectedExtraKey: "别的" } });
+    const result = await f.run();
+    expect(result.shots[0].fields.timeline).toBe(timeline);
+    expect(result.shots[0].fields).not.toHaveProperty("unexpectedExtraKey");
+    expect(f.prompts).toHaveLength(2);
+  });
 });
