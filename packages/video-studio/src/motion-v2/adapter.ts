@@ -64,11 +64,11 @@ function motionCast(row: Row, character: string): boolean {
 function motionFrame(shots: Row[], brief: Row, intent: string) {
   let cursor = 0;
   const beats: Row[] = [];
-  const projected: Array<{ id: string; start: number; seconds: number; card: Row }> = [];
+  const projected: Array<{ id: string; sourceId: string; start: number; seconds: number; card: Row }> = [];
   for (const [index, shot] of shots.entries()) {
-    const id = String(shot.shotId ?? shot.shot_id ?? "");
-    const expected = "S" + String(index + 1).padStart(2, "0");
-    if (id !== expected) throw new Error(`MOTION_V2_SHOT_ID: expected ${expected}, got ${id || "missing"}`);
+    const sourceId = String(shot.shotId ?? shot.shot_id ?? "");
+    if (!sourceId) throw new Error("MOTION_V2_SHOT_ID: missing");
+    const id = "S" + String(index + 1).padStart(2, "0");
     const seconds = Number(shot.duration ?? shot.seconds);
     if (!Number.isSafeInteger(seconds) || seconds < 2 || seconds > 45) {
       throw new Error(`MOTION_V2_DURATION: ${id} must be a 2–45 second integer`);
@@ -90,7 +90,7 @@ function motionFrame(shots: Row[], brief: Row, intent: string) {
       purpose: field(values, "director_instruction"),
     };
     beats.push({ subject: character, cast, scene, action, line, purpose: card.purpose });
-    projected.push({ id, start: cursor, seconds, card });
+    projected.push({ id, sourceId, start: cursor, seconds, card });
     cursor += seconds;
   }
   const declared = Number(brief.duration);
@@ -140,7 +140,8 @@ export function applyNarrativeMotionV2(
   for (const [index, shot] of prompts.entries()) {
     const motion = planned.shots[index];
     const fields = object(shot.fields);
-    if (!motion || !fields || motion.shotId !== shot.shotId) throw new Error("MOTION_V2_STALE: prompt/motion shot order differs");
+    const internalId = "S" + String(index + 1).padStart(2, "0");
+    if (!motion || !fields || motion.shotId !== internalId) throw new Error("MOTION_V2_STALE: prompt/motion shot order differs");
     for (const key of [
       "director_instruction", "composition", "camera_movement", "action",
       "depth_of_field", "timeline", "pacing", "transition",
@@ -167,7 +168,10 @@ export function applyNarrativeMotionV2(
     library: planned.library,
     digest,
     policy: planned.policy,
-    shots: planned.shots.map(shot => ({ shotId: shot.shotId, motionId: shot.motion_id, name: shot.name, cool: shot.cool })),
+    shots: planned.shots.map((shot, index) => ({
+      shotId: String(prompts[index]?.shotId ?? prompts[index]?.shot_id ?? shot.shotId),
+      motionId: shot.motion_id, name: shot.name, cool: shot.cool,
+    })),
   };
 }
 
