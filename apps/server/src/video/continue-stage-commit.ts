@@ -268,7 +268,8 @@ interface StageTransition {
 
 type G6Rejection = Required<StageTransition>;
 type G7Rejection = Required<StageTransition> & { kind: "narrative-g7" };
-type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" }) | G7Rejection;
+type G2Rejection = Required<StageTransition> & { kind: "narrative-g2" };
+type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" }) | G7Rejection | G2Rejection;
 
 /** The gate runner verifies all external artifacts. Inside the transaction bind
  * that verdict to the bytes of the locked source, including its accepted gates. */
@@ -314,6 +315,30 @@ function checkNarrativeG7Rejection(previous: Buffer, bytes: Buffer, decisionId: 
     && !result.shotlistRef && !result.scenePolicyReportRef, "G7_REJECTION");
 }
 
+/** A G2-only continuation may replace only the one rejected theme proof. It
+ * may then stop at any later rejected gate; all earlier proofs must be passed
+ * and the new theme proof must supersede the exact source decision. */
+function checkNarrativeG2Rejection(previous: Buffer, bytes: Buffer, decisionId: string) {
+  const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
+  const { gates, ...scope } = result.productionEvidence;
+  const { gates: old, ...origin } = source.productionEvidence ?? {};
+  const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
+  check(isDeepStrictEqual(scope, origin) && Array.isArray(old) && old.length === 1
+    && old[0]?.gate === "G2_THEME" && old[0]?.approved === false
+    && ["failed", "blocked"].includes(String(old[0]?.status)) && old[0]?.degraded === false
+    && old[0]?.autoApproval?.evidenceDigest === decisionId, "G2_PREDECESSOR");
+  check(Array.isArray(gates) && gates.length >= 1 && gates.length <= order.length
+    && gates.every((gate: { gate: string }, i: number) => gate.gate === order[i]), "G2_GATES");
+  check(gates[0].gate === "G2_THEME" && gates[0].supersedesDecisionId === decisionId, "G2_SUPERSEDED");
+  check(gates.slice(0, -1).every((gate: { approved: boolean; status: string; degraded: boolean }) =>
+    gate.approved === true && gate.status === "passed" && gate.degraded === false), "G2_PREDECESSOR");
+  const last = gates[gates.length - 1];
+  check(last.approved === false && ["failed", "blocked"].includes(String(last.status)), "G2_REJECTION");
+  check(!result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef && !result.marketingFactsRef
+    && !result.shotlistRef && !result.scenePolicyReportRef && !result.insightInterruption
+    && !result.promptContinuation && !result.finalContinuation && !result.insightContinuation, "G2_OUTCOME");
+}
+
 async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, bytes: Buffer, kind: string,
   previous: Buffer, transition?: Transition) {
   const result = JSON.parse(bytes.toString("utf8"));
@@ -324,6 +349,21 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
     && evidence.projectId === input.projectId && evidence.runId === input.runId && evidence.attempt === input.attempt
     && evidence.pipelineKind === kind && Array.isArray(evidence.gates), "OUTPUT_UNVERIFIED");
   if (transition) {
+    if (transition.kind === "narrative-g2") {
+      const lineage = result.narrativeGateContinuation;
+      const stem = `stages/preproduction/attempt-${input.attempt}`;
+      check(kind === "narrative" && lineage?.gate === "G2_THEME" && lineage.runId === input.runId
+        && lineage.stageRunId === input.stageRunId && lineage.attempt === input.attempt
+        && lineage.sourceOutputSha256 === input.expectedOutputSha256
+        && lineage.sourceDecisionId === transition.sourceDecisionId && transition.sourceDecisionId
+        && sha(await read(join(store.root, stem + ".input.json"))) === transition.inputSha256, "SOURCE_CHANGED");
+      check(transition.failure.errorClass && transition.failure.errorClass !== "RECEIPT_UNVERIFIED"
+        && transition.failure.errorMsg?.trim()
+        && (result.modelCallOutcomes === undefined || Array.isArray(result.modelCallOutcomes)
+          && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete")), "FAILURE_UNVERIFIED");
+      checkNarrativeG2Rejection(previous, bytes, transition.sourceDecisionId);
+      return;
+    }
     if (transition.kind === "narrative-g7") {
       const source = result.finalContinuation;
       const stem = `stages/preproduction/attempt-${input.attempt}`;
@@ -430,6 +470,16 @@ export async function commitG6RejectedStage(input: ContinuedStageCommit, transit
     && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
     && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
   return commit(input, { ...transition, kind: "narrative" });
+}
+
+/** Record a verified narrative G2-only continuation. Success continues to use
+ * commitContinuedStage after the runner verifies the complete gate chain. */
+export async function commitNarrativeGateContinuedStage(input: ContinuedStageCommit, transition: G6Rejection) {
+  check(transition?.failure && /^[a-f0-9]{64}$/u.test(transition.inputSha256)
+    && typeof transition.sourceDecisionId === "string" && transition.sourceDecisionId.trim()
+    && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
+    && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
+  return commit(input, { ...transition, kind: "narrative-g2" });
 }
 
 /** Record a verified narrative G7 rejection; G6 and its reviewed cards must remain unchanged. */

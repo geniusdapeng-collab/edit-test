@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { compilePromptShot, promptContractManifestHash, type PromptCompileShot } from "@hyperreality/video-studio";
 import { sceneBindings, sceneManifest } from "./scene-binding.js";
@@ -79,18 +79,31 @@ export function recoverCurrentCards(input: CurrentCardsInput) {
   const { checkpoint, shots: originalShots } = readG6Checkpoint({ ...input, checkpoint: gates[3]!.promptCheckpoint });
   const root = join(workDir, "gates", projectId, "attempt-" + attempt);
   const review = source ? g6ReviewDirectory(root, source) : root;
+  /** A gate may sit in the original attempt directory or in a same-attempt
+   * continuation directory. Its own receipt names the report; stay inside
+   * this attempt's gate tree and never accept another attempt's file. */
+  const gateReport = (gate: Row, index: number) => {
+    const auto = row(gate.autoApproval);
+    const refs = Array.isArray(auto.evidenceRefs) ? auto.evidenceRefs.map(row) : [];
+    if (refs.length === 1 && refs[0]?.kind === "file" && typeof refs[0]?.ref === "string") {
+      const report = resolve(workDir, refs[0]!.ref as string);
+      check(basename(report) === String(gate.gate) + ".md" && report.startsWith(root + "/"), "REPORT_PATH");
+      return report;
+    }
+    return join(index < 3 ? root : review, String(gate.gate) + ".md");
+  };
   const reports = gates.map((g, i) => {
     const auto = row(g.autoApproval);
     const expected = i < 3 ? g.status === "passed" && auto.outcome === "passed"
       : (g.status === "blocked" && auto.outcome === "blocked") || (g.status === "failed" && auto.outcome === "repair");
     check(g.approved === (i < 3) && expected && g.degraded === false && auto.gateKey === g.gate, "GATE_STATUS");
-    return pinnedFile(join(i < 3 ? root : review, String(g.gate) + ".md"), auto.artifactSha256).text;
+    return pinnedFile(gateReport(g, i), auto.artifactSha256).text;
   });
   const g6 = gates[3]!, quality = row(g6.promptQuality), proof = row(quality.evidence), hashes = row(proof.sha256);
   check(quality.mode === "enforce" && proof.mode === quality.mode && quality.g6Eligible === false
     && (quality.status === "rejected" || quality.status === "stalled") && proof.schemaVersion === SEMANTIC_QUALITY_POLICY_VERSION
     && proof.status === quality.status && quality.decisionId === g6.decisionId, "QUALITY");
-  const qualityDir = join(review, "prompt-quality");
+  const qualityDir = join(dirname(gateReport(g6, 3)), "prompt-quality");
   const proofs = rows(g6.evidence);
   const artifact = (name: string, file: unknown, digest: unknown) => {
     const path = join(qualityDir, name);

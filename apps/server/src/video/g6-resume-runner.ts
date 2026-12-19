@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath } from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import { assertSystemAutoApprovalReceipt } from "@workloom/pipeline-control";
 import { VIDEO_SYSTEM_AUTO_APPROVAL_POLICY as policy } from "@hyperreality/video-pipeline";
@@ -100,7 +100,11 @@ export async function verifyGate(gate: Row, dir: string, workDir: string, reject
     policyId: policy.id, policyVersion: policy.version, gateKey: key,
     outcome: rejected ? gate.status === "blocked" ? "blocked" : "repair" : "passed",
   });
-  const report = join(dir, key + ".md"), hash = digest(await read(report));
+  const refs = Array.isArray(receipt.evidenceRefs) ? receipt.evidenceRefs : [];
+  check(refs.length === 1 && refs[0]?.kind === "file" && typeof refs[0]?.ref === "string", "GATE_BINDING");
+  const report = resolve(workDir, refs[0]!.ref as string);
+  check(report.startsWith(dir + "/") && basename(report) === key + ".md", "GATE_BINDING");
+  const hash = digest(await read(report));
   check(receipt.action === actions.get(key) && receipt.artifactSha256 === hash && receipt.expectedFactHash === hash
     && receipt.factHash === hash && equal(receipt.evidenceRefs, [{ id: "gate:" + key, kind: "file", sha256: hash,
       ref: relative(workDir, report) }]), "GATE_BINDING");

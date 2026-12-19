@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { evaluateVideoSystemAutoApproval } from "@hyperreality/video-pipeline";
 import { ArchiveStore, type StageContext } from "@hyperreality/video-studio";
 import type { ProjectLease } from "./archive-host.js";
 import { rejectedG6Fixture } from "./g6-resume.test-support.js";
@@ -280,6 +282,33 @@ describe("bound G6 stage runner", { timeout: 30_000 }, () => {
       expect(await f.store.readBytes(outputRef)).toEqual(f.original);
       await expect(f.bound()).rejects.toThrow("ALREADY_CLAIMED");
     });
+  it("recovers G6 after a G2 continuation writes the theme proof in its own directory", async () => {
+    const f = await fixture();
+    const workDir = f.args().workDir;
+    const gateDir = join(workDir, "gates", input.projectId, "attempt-3");
+    const dir = join(gateDir, "narrative-gate-continuation", "c".repeat(64));
+    await mkdir(dir, { recursive: true });
+    const reportPath = join(dir, "G2_THEME.md"), text = "G2 续跑通过后的新报告 fixture";
+    await writeFile(reportPath, text);
+    const sha = createHash("sha256").update(text).digest("hex");
+    const passed = { status: "passed" as const, detail: "fixture", evidenceRef: "fixture" };
+    const { receipt } = evaluateVideoSystemAutoApproval(true, {
+      gateKey: "G2_THEME", action: "theme.confirm", artifactSha256: sha, factHash: sha, expectedFactHash: sha,
+      deterministicChecks: [{ ...passed, id: "fixture", category: "deterministic" as const, status: "passed" as const }],
+      budget: passed, qualification: passed, permission: passed, fence: passed,
+      evidenceRefs: [{ id: "gate:G2_THEME", kind: "file", sha256: sha, ref: relative(workDir, reportPath) }],
+    });
+    const newG2 = { ...f.previous[0]!, autoApproval: receipt,
+      evidence: [{ path: reportPath, sha256: sha, scope: "complete-text" as const }],
+      supersedesDecisionId: (f.previous[0] as { autoApproval: { evidenceDigest: string } }).autoApproval.evidenceDigest };
+    f.output.productionEvidence.gates[0] = newG2;
+    f.candidate.output_sha256 = (await f.store.writeJsonAtomic(outputRef, f.output)).sha256;
+    const saved = await open();
+    expect((saved.gates[0]!.evidence as Array<{ path: string }>)[0]!.path).toBe(reportPath);
+    expect(saved.continuationDir).toBe(join(gateDir, "g6-continuation"));
+    expect(saved.failure.decisionId).toBe(f.g6.decisionId);
+    await saved.lease.release();
+  });
   it("archives every failed review byte without a new stage or another try after restart", async () => {
     const f = await fixture(), saved = await open();
     const output = { success: false, feedback: "改".repeat(24000), evidence: f.output.productionEvidence };

@@ -7,9 +7,11 @@ import { sha256Json } from "@hyperreality/video-studio";
 import { scopedRows } from "./archive-host.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
 import { prepareG7Resume, type G7ResumeContext } from "./g7-resume-runner.js";
+import { prepareNarrativeGateResume, type NarrativeGateResumeContext } from "./narrative-gate-resume-runner.js";
 import { continueG7Review, continuePromptCheckpoint } from "./studio-worker.js";
 import {
-  NARRATIVE_G7_REPAIR_MODE, NARRATIVE_PROMPT_REPAIR_MODE, SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
+  NARRATIVE_G2_REPAIR_MODE, NARRATIVE_G7_REPAIR_MODE, NARRATIVE_PROMPT_REPAIR_MODE,
+  SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
   type PromptRepairLaunch, type PromptRepairPlanDto, type PromptRepairReady, type PromptRepairRequest,
 } from "./approved-source-plan.js";
 
@@ -68,6 +70,30 @@ function narrativeContextPlan(context: G6ResumeContext, finishedAt: StageRow["fi
   };
 }
 
+function narrativeG2ContextPlan(context: NarrativeGateResumeContext, finishedAt: StageRow["finished_at"]): PromptRepairReady {
+  const time = finishedAt ? Date.parse(String(finishedAt)) : NaN;
+  const sourceCollectedAt = Number.isFinite(time) ? new Date(time).toISOString() : new Date().toISOString();
+  const planDigest = sha256Json({
+    schemaVersion: "workloom.narrative-g2-resume-plan/v1",
+    projectId: context.projectId, runId: context.runId, attempt: context.attempt,
+    sourceOutputSha256: context.failure.outputSha256, sourceDecisionId: context.failure.decisionId,
+  });
+  return {
+    kind: "ready", supported: true, pipelineKind: "narrative",
+    supportedPipelines: SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
+    mode: NARRATIVE_G2_REPAIR_MODE,
+    projectId: context.projectId, expectedLatestAttempt: context.attempt,
+    sourceRunId: context.runId, sourceOutputSha256: context.failure.outputSha256,
+    planDigest, sourceCollectedAt, sourceExpiresAt: null,
+    // G2 is the first narrative gate: there is no earlier approved gate to retain.
+    retainedGates: [], retainedShotCount: 0, authoringFields: [],
+    warnings: [
+      "本计划只重审 G2 主题：同一 run/attempt 从主题门继续，不新建项目或 attempt。",
+      "G2 之前没有已通过的门；同一 G2 失败源只允许一次主题续接，再次 G2 退修后须按原项目重启。",
+    ],
+  };
+}
+
 function narrativeG7ContextPlan(context: G7ResumeContext, finishedAt: StageRow["finished_at"]): PromptRepairReady {
   const time = finishedAt ? Date.parse(String(finishedAt)) : NaN;
   const sourceCollectedAt = Number.isFinite(time) ? new Date(time).toISOString() : new Date().toISOString();
@@ -113,6 +139,28 @@ export async function readNarrativePromptRepairPlan(
     return unavailable(projectId, row.status === "failed" ? "SOURCE_UNVERIFIED" : "SOURCE_NOT_FAILED",
       "只从当前最新、已明确失败的叙事预生产尝试接续；运行中、已完成或结果待核实不能重跑。");
   }
+  // A G2-only continuation has one rejected gate and no G6 checkpoint, so
+  // try that narrow source before the G7/G6 checkpoint paths.
+  try {
+    const g2Context = await prepareNarrativeGateResume(scope, {
+      projectId, expectedRunId: row.run_id, expectedAttempt: Number(row.attempt), operatorId,
+      expectedOutputSha256: row.output_sha256,
+    });
+    try { return narrativeG2ContextPlan(g2Context, row.finished_at); }
+    finally { await g2Context.lease.release(); }
+  } catch (error) {
+    const message = errorText(error);
+    if (message.startsWith("G2_RESUME_RETRY_EXHAUSTED")) {
+      return unavailable(projectId, "NARRATIVE_G2_RESUME_EXHAUSTED",
+        `本轮 G2 主题续接次数已用尽，未启动重审：${message}`);
+    }
+    if (message.startsWith("G2_RESUME_") && message !== "G2_RESUME_NOT_GATE") {
+      return unavailable(projectId, "NARRATIVE_G2_CHECKPOINT_REQUIRED",
+        `当前最新尝试不能按 G2 主题续接：${message}`);
+    }
+    if (message !== "G2_RESUME_NOT_GATE") throw error;
+  }
+
   // A failing G6 rejection has four gates and is not a G7 source; only a
   // verified G6-passed/G7-rejected source may enter the G7-only continuation.
   try {
@@ -164,6 +212,22 @@ export async function repairNarrativePromptPrompts(
   if (plan.kind !== "ready") return { kind: "stale", message: plan.message };
   if (plan.expectedLatestAttempt !== request.expectedLatestAttempt || plan.planDigest !== request.planDigest) {
     return { kind: "stale", message: "检查后来源或 G6 修复计划已变化，未启动修复；请重新检查。" };
+  }
+  if (plan.mode === NARRATIVE_G2_REPAIR_MODE) {
+    try {
+      const resumed = await continuePromptCheckpoint(scope, {
+        projectId: request.projectId, expectedRunId: plan.sourceRunId,
+        expectedAttempt: plan.expectedLatestAttempt, operatorId,
+        expectedOutputSha256: plan.sourceOutputSha256,
+      });
+      return { kind: "started", runId: resumed.runId, sourceAttempt: resumed.attempt };
+    } catch (error) {
+      const message = errorText(error);
+      if (/G2_RESUME_ALREADY_CLAIMED|G2_RESUME_ALREADY|G2_RESUME_BUSY/.test(message)) {
+        return { kind: "busy", message: "本轮 G2 主题续接已受理或正在执行，未重复启动；请用原回执查询。" };
+      }
+      throw error;
+    }
   }
   if (plan.mode === NARRATIVE_G7_REPAIR_MODE) {
     try {

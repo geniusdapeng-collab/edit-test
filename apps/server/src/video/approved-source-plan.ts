@@ -31,6 +31,7 @@ export interface ApprovedSourceScope { tenantId: string; workspaceId: string }
 export const APPROVED_SOURCE_REPAIR_MODE = "approved-source-prompt-repair" as const;
 export const NARRATIVE_PROMPT_REPAIR_MODE = "narrative-g6-continue" as const;
 export const NARRATIVE_G7_REPAIR_MODE = "narrative-g7-continue" as const;
+export const NARRATIVE_G2_REPAIR_MODE = "narrative-g2-continue" as const;
 export const APPROVED_SOURCE_REPAIR_INPUT_SCHEMA = "workloom.approved-source-repair-input/v1" as const;
 export const APPROVED_SOURCE_ADOPTION_SCHEMA = "workloom.approved-source-adoption/v1" as const;
 export const SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES = ["marketing", "narrative"] as const;
@@ -153,7 +154,7 @@ export interface PromptRepairReady {
   supported: true;
   pipelineKind: "marketing" | "narrative";
   supportedPipelines: readonly string[];
-  mode: typeof APPROVED_SOURCE_REPAIR_MODE | typeof NARRATIVE_PROMPT_REPAIR_MODE | typeof NARRATIVE_G7_REPAIR_MODE;
+  mode: typeof APPROVED_SOURCE_REPAIR_MODE | typeof NARRATIVE_PROMPT_REPAIR_MODE | typeof NARRATIVE_G7_REPAIR_MODE | typeof NARRATIVE_G2_REPAIR_MODE;
   projectId: string;
   expectedLatestAttempt: number;
   sourceRunId: string;
