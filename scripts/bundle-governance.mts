@@ -36,7 +36,9 @@ const baseVersion = process.env.WORKLOOM_BASE_VERSION
 const uiVersion = process.env.WORKLOOM_UI_VERSION
   ?? readVersion(join(root, "packages/ui/package.json"))
   ?? readVersion(join(root, ".workloom-ui.json"))
-  ?? (() => { throw new Error("无法确定共享 UI 版本；行业仓必须先完成稳定基座接入"); })();
+  // Client apps and @workloom/ui were removed from this server-only fork.
+  // Retain the last compatible UI contract version for manifest validation.
+  ?? "0.1.19";
 const iconNames = new Set<string>(WORKLOOM_BUNDLE_NAVIGATION_ICONS);
 const navigationGroups = new Set<string>(WORKLOOM_NAVIGATION_GROUPS);
 const baseWidgetComponents = new Set<string>(WORKLOOM_BUNDLE_HOME_COMPONENTS);

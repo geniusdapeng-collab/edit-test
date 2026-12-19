@@ -366,14 +366,6 @@ if (process.env.SKILL_OPS_MODE === "official") {
   console.log("官方运营台端点已挂载：GET /skill-dist/manifest.json · POST /skill-ops/reflux");
 }
 
-/** apps/webc 静态托管（C 端小程序/H5 演示壳；dist 不存在则跳过不报错） */
-const webcDist = join(dirname(fileURLToPath(import.meta.url)), "../../webc/dist");
-if (existsSync(webcDist)) {
-  app.use("/app/c/*", serveStatic({ root: webcDist, rewriteRequestPath: (p) => p.replace(/^\/app\/c/, "") || "/" }));
-  app.get("/app/c", (c) => c.redirect("/app/c/"));
-  console.log(`apps/webc 静态托管已挂载：/app/c → ${webcDist}`);
-}
-
 // 桌面自包含默认仅本机回环（D-SEC1 交付审计实证：@hono/node-server 缺省绑 0.0.0.0，
 // 客户机上等于对局域网开放 API）；官方服务端部署用 SERVER_HOST=0.0.0.0 显式放开
 const host = process.env.SERVER_HOST ?? "127.0.0.1";

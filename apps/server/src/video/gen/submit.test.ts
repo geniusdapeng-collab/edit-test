@@ -234,7 +234,7 @@ describe("提交状态机与接受后原子记账", () => {
     const send = vi.fn(async () => Response.json({ output: { task_id: "accepted-scene" } }));
     vi.stubGlobal("fetch", send);
     try {
-      const image = readFileSync(new URL("../../../../site/assets/scene-bridge.jpg", import.meta.url));
+      const image = readFileSync(new URL("./fixtures/scene-bridge.jpg", import.meta.url));
       const sha256 = renderSha256(image);
       const description = "中间有一座拱桥，画面右侧是河岸。";
       const sceneRequest = (bindingSha256: string) => request({

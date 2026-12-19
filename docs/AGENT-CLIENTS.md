@@ -55,7 +55,7 @@ ARCHIVE_ENABLED=1 ARCHIVE_AUTO_RESUME=0 SERVER_HOST=127.0.0.1 SERVER_PORT=48787 
 
 上面是隔离源码服务的启动方式。做真实模型作业时，在**启动前**另外为服务进程配置 `LLM_PROVIDER=deepseek`、`LLM_MODEL=deepseek-flash` 和经授权的 OpenAI 兼容 `LLM_BASE_URL`；密钥用 `DEEPSEEK_API_KEY` 或 `LLM_API_KEY`。媒体走批准的 `SEEDANCE_ENDPOINT`、`SEEDREAM_ENDPOINT` 与 `VOLCENGINE_ARK_API_KEY`；独立 CLI 还读取其 `--keys-file` 中的 `ARK_BASE_URL`、模型和密钥。传给服务的配置与传给独立 CLI 的配置都需逐项核对。按本轮合同和仓内规则启用 `PROMPT_CONTRACT_V2=enforce`。启动前期前核对前期预算；付费提交视频前再核对本轮 G7 当前性和付费授权。模型密钥由既有服务或受控 Film 运行环境提供；接入配置不保存或转发上游模型密钥值。媒体接续的既有预算与网关配置见下文，配置生成成功不等于预算已具备。用 `NODE_ENV=production` 时按 `.env.example` 配置生产签名及脱敏变量，使用实际会员认证；公开演示登录在该档位关闭。
 
-上述命令在单独终端前台运行服务。端口使用未占用值，后面的 URL 与之保持一致。需要图形界面时，在另一终端从仓库根运行 `SERVER_PORT=48787 pnpm -C apps/web dev --host 127.0.0.1`，打开启动日志给出的本机地址并按实际账号登录。真实供应商仅在已经批准的作业执行中调用。本机健康响应、测试工作区和 `LLM_PROVIDER=mock` 都不能证明真实生成可用。正式试跑使用授权的实际模型配置、实际余额与工作区预算，保持服务仅监听回环地址。
+上述命令在单独终端前台运行服务。端口使用未占用值，后面的 URL 与之保持一致。本仓已移除客户端页面，请通过 tRPC/CLI 或本指南的 MCP 工具调用服务端能力。真实供应商仅在已经批准的作业执行中调用。本机健康响应、测试工作区和 `LLM_PROVIDER=mock` 都不能证明真实生成可用。正式试跑使用授权的实际模型配置、实际余额与工作区预算，保持服务仅监听回环地址。
 
 在 Agent 的终端打开同一工作树。由授权方式向实际客户端进程注入本工作区 B 端成员令牌 `WORKLOOM_ACCESS_TOKEN`；受控桌面实例也可以注入其 `WORKLOOM_DESKTOP_LOGIN_KEY`。后者只用于同一已核验产品连接上的正式 `auth.desktopLogin`，返回的成员会话留在进程内存。无有效成员会话时先按实际产品登录流程取得或更新会话，不能以演示身份替代。再检查只读健康接口和模型目录。无服务时可以单独运行不带 `--api` 的预检。
 

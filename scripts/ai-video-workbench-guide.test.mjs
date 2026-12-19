@@ -7,7 +7,6 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { invokeCapability, loadCatalog, mcpTools } from "./agent-capabilities.mjs";
-import { copyRuntimeSources } from "./pack-workspace-modules.mjs";
 import { GUIDE_CAPABILITY_ID, GUIDE_PATH, MAX_GUIDE_BYTES, workbenchGuide } from "../bundles/geo-growth/capabilities/workbench-guide.mjs";
 import { productionPlan } from "../bundles/geo-growth/capabilities/video.mjs";
 
@@ -30,9 +29,16 @@ function temp(t, prefix = "workloom 视频指南 中文 空格-") {
   return root;
 }
 
+function copyAssets(root, dest, sourcePaths) {
+  for (const path of sourcePaths) {
+    const target = join(dest, path);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(root, path), target);
+  }
+}
 function fixture(t) {
   const root = temp(t);
-  copyRuntimeSources(ROOT, root, [...CLI_ASSETS, ...CATALOG_ASSETS, GUIDE_PATH]);
+  copyAssets(ROOT, root, [...CLI_ASSETS, ...CATALOG_ASSETS, GUIDE_PATH]);
   return root;
 }
 
@@ -239,49 +245,6 @@ test("缺指南的真实CLI与MCP均保留失败事实", (t) => {
   const replies = mcp(root, guideCalls());
   assert.equal(replies.get(3).result.isError, true);
   assert.equal(JSON.parse(replies.get(3).result.content[0].text).error.code, "GUIDE_UNAVAILABLE");
-});
-
-function packGuideBlock(path) {
-  const source = readFileSync(join(ROOT, path), "utf8");
-  const block = source.match(/^# VIDEO_WORKBENCH_ASSETS:BEGIN\n([\s\S]*?)^# VIDEO_WORKBENCH_ASSETS:END$/mu)?.[1];
-  assert.ok(block, `${path} must copy the fixed guide and actual CLI readers`);
-  return block;
-}
-
-test("三个真实pack脚本的固定资产复制块能运行，载荷CLI/MCP全文与SHA一致", (t) => {
-  for (const script of ["scripts/pack-electron-payload.sh", "scripts/pack-macos.sh", "scripts/pack-windows.sh"]) {
-    const payload = temp(t, "workloom installed 中文 空格-");
-    copyRuntimeSources(ROOT, payload, CATALOG_ASSETS);
-    const block = packGuideBlock(script);
-    execFileSync("/bin/bash", ["-eu", "-c", block], {
-      cwd: ROOT, encoding: "utf8",
-      env: { ...process.env, R: payload, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
-    });
-    for (const path of [GUIDE_PATH, ...CLI_ASSETS]) {
-      assert.equal(hash(readFileSync(join(payload, path))), hash(readFileSync(join(ROOT, path))), `${script}: ${path}`);
-    }
-    assert.equal(existsSync(join(payload, "docs/AGENT-CLIENTS.md")), false);
-    assert.equal(existsSync(join(payload, "work")), false);
-    const output = cli(payload, ["invoke", GUIDE_CAPABILITY_ID]);
-    assert.equal(output.status, 0, output.stderr);
-    assertBody(JSON.parse(output.stdout));
-    const replies = mcp(payload, guideCalls());
-    assert.equal(replies.get(3).result.isError, false);
-    assertBody(JSON.parse(replies.get(3).result.content[0].text));
-  }
-});
-
-test("实际pack固定复制块遇到缺指南会非零退出", (t) => {
-  const root = fixture(t);
-  copyRuntimeSources(ROOT, root, ["scripts/pack-workspace-modules.mjs", "scripts/payload-policy.mjs", "scripts/product-runtime.mjs"]);
-  rmSync(join(root, GUIDE_PATH));
-  const payload = temp(t, "workloom incomplete payload-");
-  const result = spawnSync("/bin/bash", ["-eu", "-c", packGuideBlock("scripts/pack-electron-payload.sh")], {
-    cwd: root, encoding: "utf8",
-    env: { ...process.env, R: payload, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}` },
-  });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /视频指南载荷缺件/u);
 });
 
 test("未就绪计划指向指南，省略可运行命令并保持无生产资格", () => {
