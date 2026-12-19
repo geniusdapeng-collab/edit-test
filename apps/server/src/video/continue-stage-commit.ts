@@ -267,7 +267,8 @@ interface StageTransition {
 }
 
 type G6Rejection = Required<StageTransition>;
-type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" });
+type G7Rejection = Required<StageTransition> & { kind: "narrative-g7" };
+type Transition = (StageTransition & { kind: "marketing" }) | (G6Rejection & { kind: "narrative" }) | G7Rejection;
 
 /** The gate runner verifies all external artifacts. Inside the transaction bind
  * that verdict to the bytes of the locked source, including its accepted gates. */
@@ -291,6 +292,28 @@ function checkNarrativeRejection(previous: Buffer, bytes: Buffer, decisionId: st
     && Array.isArray(gate.evidence) && gate.evidence.length > 0, "G6_REJECTION");
 }
 
+/** A G7-only continuation keeps all four passed gates (including G6) byte-identical. */
+function checkNarrativeG7Rejection(previous: Buffer, bytes: Buffer, decisionId: string) {
+  const source = JSON.parse(previous.toString("utf8")), result = JSON.parse(bytes.toString("utf8"));
+  const { gates, ...scope } = result.productionEvidence;
+  const { gates: old, ...origin } = source.productionEvidence ?? {};
+  const order = ["G2_THEME", "G3_INSIGHT", "G4_PRD", "G6_PROMPT", "G7_FINAL"];
+  check(isDeepStrictEqual(scope, origin) && Array.isArray(old) && old.length === order.length
+    && Array.isArray(gates) && gates.length === order.length
+    && order.every((key, i) => old[i]?.gate === key && gates[i]?.gate === key)
+    && old.slice(0, 4).every((g: { approved: boolean; status: string; degraded: boolean }, i: number) =>
+      g.approved === true && g.status === "passed" && g.degraded === false && isDeepStrictEqual(gates[i], g))
+    && old[4].approved === false && ["failed", "blocked"].includes(String(old[4].status))
+    && old[4].autoApproval?.evidenceDigest === decisionId
+    && gates[4].approved === false && ["failed", "blocked"].includes(String(gates[4].status))
+    && gates[4].via === "deterministic" && gates[4].degraded === false
+    && isDeepStrictEqual(gates[4].promptContract, gates[3].promptContract)
+    && gates[4].renderEligibility?.eligible === false
+    && Array.isArray(gates[4].evidence) && gates[4].evidence.length > 0
+    && !result.receiptUnverified && !result.promptsRef && !result.cliShotlistRef && !result.marketingFactsRef
+    && !result.shotlistRef && !result.scenePolicyReportRef, "G7_REJECTION");
+}
+
 async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, bytes: Buffer, kind: string,
   previous: Buffer, transition?: Transition) {
   const result = JSON.parse(bytes.toString("utf8"));
@@ -301,6 +324,25 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
     && evidence.projectId === input.projectId && evidence.runId === input.runId && evidence.attempt === input.attempt
     && evidence.pipelineKind === kind && Array.isArray(evidence.gates), "OUTPUT_UNVERIFIED");
   if (transition) {
+    if (transition.kind === "narrative-g7") {
+      const source = result.finalContinuation;
+      const stem = `stages/preproduction/attempt-${input.attempt}`;
+      check(kind === "narrative" && source?.gate === "G7_FINAL" && source.runId === input.runId
+        && source.stageRunId === input.stageRunId && source.attempt === input.attempt
+        && source.sourceOutputSha256 === input.expectedOutputSha256
+        && source.sourceDecisionId === transition.sourceDecisionId && transition.sourceDecisionId
+        && Number.isSafeInteger(source.serial) && source.serial >= 1
+        && Number.isSafeInteger(source.limit) && source.serial <= source.limit
+        && sha(await read(join(store.root, stem + ".input.json"))) === transition.inputSha256, "SOURCE_CHANGED");
+      if (transition.failure) {
+        check(transition.failure.errorClass && transition.failure.errorClass !== "RECEIPT_UNVERIFIED"
+          && transition.failure.errorMsg?.trim()
+          && (result.modelCallOutcomes === undefined || Array.isArray(result.modelCallOutcomes)
+            && result.modelCallOutcomes.every((call: { dispatchOutcome?: string }) => call?.dispatchOutcome === "verified-complete")), "FAILURE_UNVERIFIED");
+        checkNarrativeG7Rejection(previous, bytes, transition.sourceDecisionId);
+        return;
+      }
+    } else {
     const marketing = transition.kind === "marketing";
     const source = marketing ? result.insightContinuation : result.promptContinuation;
     const stem = `stages/preproduction/attempt-${input.attempt}`;
@@ -354,6 +396,7 @@ async function validateOutput(store: ArchiveStore, input: ContinuedStageCommit, 
     }
     check(marketing && result.marketingFactsRef === stem + ".marketing-facts.json"
       && sha(await read(join(store.root, result.marketingFactsRef))) === result.marketingFactsSha256, "FACTS_MISMATCH");
+    }
   }
   for (const gate of ["G6_PROMPT", "G7_FINAL"]) {
     const matches = evidence.gates.filter((row: { gate: string }) => row.gate === gate);
@@ -387,6 +430,15 @@ export async function commitG6RejectedStage(input: ContinuedStageCommit, transit
     && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
     && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
   return commit(input, { ...transition, kind: "narrative" });
+}
+
+/** Record a verified narrative G7 rejection; G6 and its reviewed cards must remain unchanged. */
+export async function commitG7RejectedStage(input: ContinuedStageCommit, transition: G6Rejection) {
+  check(transition?.failure && /^[a-f0-9]{64}$/u.test(transition.inputSha256)
+    && typeof transition.sourceDecisionId === "string" && transition.sourceDecisionId.trim()
+    && typeof transition.failure.errorClass === "string" && transition.failure.errorClass.trim()
+    && typeof transition.failure.errorMsg === "string" && transition.failure.errorMsg.trim(), "INVALID_INPUT");
+  return commit(input, { ...transition, kind: "narrative-g7" });
 }
 
 async function commit(input: ContinuedStageCommit, transition?: Transition) {
@@ -460,7 +512,8 @@ async function commit(input: ContinuedStageCommit, transition?: Transition) {
     }
   });
   // Never roll back committed output on failure to write an archive projection.
-  const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, projectId, transition?.kind ?? "narrative", undefined,
+  const archive = new ArchiveStore(archiveWorkDir(), scope.workspaceId, projectId,
+    transition?.kind === "marketing" ? "marketing" : "narrative", undefined,
     async fn => lease.withScopedTransaction(async client => { await guardLease(client, input); return fn(); }));
   try {
     await archive.updateLedger("preproduction", { status, attempt, finishedAt: event.finishedAt });

@@ -6,9 +6,10 @@
 import { sha256Json } from "@hyperreality/video-studio";
 import { scopedRows } from "./archive-host.js";
 import { prepareG6Resume, type G6ResumeContext } from "./g6-resume-runner.js";
-import { continuePromptCheckpoint } from "./studio-worker.js";
+import { prepareG7Resume, type G7ResumeContext } from "./g7-resume-runner.js";
+import { continueG7Review, continuePromptCheckpoint } from "./studio-worker.js";
 import {
-  NARRATIVE_PROMPT_REPAIR_MODE, SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
+  NARRATIVE_G7_REPAIR_MODE, NARRATIVE_PROMPT_REPAIR_MODE, SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
   type PromptRepairLaunch, type PromptRepairPlanDto, type PromptRepairReady, type PromptRepairRequest,
 } from "./approved-source-plan.js";
 
@@ -67,6 +68,39 @@ function narrativeContextPlan(context: G6ResumeContext, finishedAt: StageRow["fi
   };
 }
 
+function narrativeG7ContextPlan(context: G7ResumeContext, finishedAt: StageRow["finished_at"]): PromptRepairReady {
+  const time = finishedAt ? Date.parse(String(finishedAt)) : NaN;
+  const sourceCollectedAt = Number.isFinite(time) ? new Date(time).toISOString() : new Date().toISOString();
+  const reviewed = record(context.g6.promptReviewedCheckpoint);
+  const planDigest = sha256Json({
+    schemaVersion: "workloom.narrative-g7-resume-plan/v1",
+    projectId: context.projectId, runId: context.runId, attempt: context.attempt,
+    sourceOutputSha256: context.failure.outputSha256,
+    g6DecisionId: context.g6.decisionId ?? null,
+    promptContractSha256: sha256Json(context.g6.promptContract),
+    reviewedCheckpointSha256: reviewed?.sha256 ?? null,
+    sourceDecisionId: context.failure.decisionId,
+    resumeSerial: context.resumeSerial, resumeLimit: context.resumeLimit,
+  });
+  return {
+    kind: "ready", supported: true, pipelineKind: "narrative",
+    supportedPipelines: SUPPORTED_APPROVED_SOURCE_PROMPT_REPAIR_PIPELINES,
+    mode: NARRATIVE_G7_REPAIR_MODE,
+    projectId: context.projectId, expectedLatestAttempt: context.attempt,
+    sourceRunId: context.runId, sourceOutputSha256: context.failure.outputSha256,
+    planDigest, sourceCollectedAt, sourceExpiresAt: null,
+    retainedGates: ["G2", "G3", "G4", "G6_PROMPT"],
+    retainedShotCount: context.shots.length,
+    // G7 continuation is a deterministic recheck of the G6-approved contract,
+    // never a caller-authored field replacement or another G6 semantic review.
+    authoringFields: [],
+    warnings: [
+      "本计划复用已通过的 G6 合同与审后镜头卡，只重做终审（G7），不会再次调用 G6 评审改写提示词。",
+      `每次失败只增一条服务端认领链；本轮 G7 续审 ${context.resumeSerial}/${context.resumeLimit}，用尽后不重置。`,
+    ],
+  };
+}
+
 /** Read-only check. It acquires the project lease only for the evidence read. */
 export async function readNarrativePromptRepairPlan(
   scope: ApprovedSourceScope, projectId: string, operatorId: string,
@@ -78,6 +112,27 @@ export async function readNarrativePromptRepairPlan(
   if (row.status !== "failed" || row.error_class === "RECEIPT_UNVERIFIED" || !Number.isSafeInteger(Number(row.attempt))) {
     return unavailable(projectId, row.status === "failed" ? "SOURCE_UNVERIFIED" : "SOURCE_NOT_FAILED",
       "只从当前最新、已明确失败的叙事预生产尝试接续；运行中、已完成或结果待核实不能重跑。");
+  }
+  // A failing G6 rejection has four gates and is not a G7 source; only a
+  // verified G6-passed/G7-rejected source may enter the G7-only continuation.
+  try {
+    const g7Context = await prepareG7Resume(scope, {
+      projectId, expectedRunId: row.run_id, expectedAttempt: Number(row.attempt), operatorId,
+      expectedOutputSha256: row.output_sha256,
+    });
+    try { return narrativeG7ContextPlan(g7Context, row.finished_at); }
+    finally { await g7Context.lease.release(); }
+  } catch (error) {
+    const message = errorText(error);
+    if (message.startsWith("G7_RESUME_RETRY_EXHAUSTED")) {
+      return unavailable(projectId, "NARRATIVE_G7_RESUME_EXHAUSTED",
+        `本轮 G7 续审次数已用尽，未启动重审；请重新检查或按原项目重启：${message}`);
+    }
+    if ((message.startsWith("G7_RESUME_") || message.startsWith("G6_CHECKPOINT_REVIEWED_"))
+      && !message.startsWith("G7_RESUME_GATES")) {
+      return unavailable(projectId, "NARRATIVE_G7_CHECKPOINT_REQUIRED",
+        `当前最新尝试不能按已通过 G6 的 G7 续审：${message}`);
+    }
   }
   let context: G6ResumeContext;
   try {
@@ -109,6 +164,22 @@ export async function repairNarrativePromptPrompts(
   if (plan.kind !== "ready") return { kind: "stale", message: plan.message };
   if (plan.expectedLatestAttempt !== request.expectedLatestAttempt || plan.planDigest !== request.planDigest) {
     return { kind: "stale", message: "检查后来源或 G6 修复计划已变化，未启动修复；请重新检查。" };
+  }
+  if (plan.mode === NARRATIVE_G7_REPAIR_MODE) {
+    try {
+      const resumed = await continueG7Review(scope, {
+        projectId: request.projectId, expectedRunId: plan.sourceRunId,
+        expectedAttempt: plan.expectedLatestAttempt, operatorId,
+        expectedOutputSha256: plan.sourceOutputSha256,
+      });
+      return { kind: "started", runId: resumed.runId, sourceAttempt: resumed.attempt };
+    } catch (error) {
+      const message = errorText(error);
+      if (/G7_RESUME_ALREADY_CLAIMED|G7_RESUME_ALREADY|G7_RESUME_BUSY/.test(message)) {
+        return { kind: "busy", message: "本轮 G7 终审续接已受理或正在执行，未重复启动；请用原回执查询。" };
+      }
+      throw error;
+    }
   }
   try {
     const resumed = await continuePromptCheckpoint(scope, {
