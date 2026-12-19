@@ -1020,8 +1020,83 @@ async function currentG8Status(input: ProductionReadInput & { shotId: string }, 
     ...(status === "approved" ? { qualificationId: row.id, scriptId: row.script_id,
       scriptVersion: row.script_version, payloadHash: binding.payloadHash } : {}),
     shotId: binding.shotId, modelId: binding.modelId, durationSec: binding.durationSec, estimatedCny: binding.estimatedCny,
-    allowOverage: binding.allowOverage, requestHash: binding.requestHash, expiresAt: new Date(expiresAt).toISOString(),
-    jobId: row.job_id } };
+      allowOverage: binding.allowOverage, requestHash: binding.requestHash, expiresAt: new Date(expiresAt).toISOString(),
+      jobId: row.job_id } };
+}
+
+export type G8ContinuationNext =
+  | { action: "qualify"; reason: "no_ticket" | "expired" | "stale" | "rejected" }
+  | { action: "await_approval"; approvalId: string }
+  | { action: "retry_submit"; g8ApprovalId: string; allowOverage: boolean }
+  | { action: "poll"; jobId: string | null }
+  | { action: "reconcile"; jobId: string | null; requestHash: string }
+  | { action: "stop"; code: "G8_APPROVAL_CONSUMED"; message: string };
+
+type G8PlanTicket = {
+  approvalId: string; status: G8ContinuationStatus; allowOverage: boolean; jobId: string | null;
+  requestHash: string;
+};
+
+/** Pure next-step mapping. It never creates a qualification, consumes an approval or dispatches. */
+export function g8ContinuationNext(ticket: G8PlanTicket | null): G8ContinuationNext {
+  if (!ticket) return { action: "qualify", reason: "no_ticket" };
+  switch (ticket.status) {
+    case "pending": return { action: "await_approval", approvalId: ticket.approvalId };
+    case "approved": return { action: "retry_submit", g8ApprovalId: ticket.approvalId, allowOverage: ticket.allowOverage };
+    case "submitted": return { action: "poll", jobId: ticket.jobId };
+    case "outcome_unknown": return { action: "reconcile", jobId: ticket.jobId, requestHash: ticket.requestHash };
+    case "consumed": return { action: "stop", code: "G8_APPROVAL_CONSUMED",
+      message: "该审批已核销。若已有 jobId 只对账原提交；不得换审批号或重新投递。" };
+    case "expired": return { action: "qualify", reason: "expired" };
+    case "stale": return { action: "qualify", reason: "stale" };
+    case "rejected": return { action: "qualify", reason: "rejected" };
+  }
+}
+
+export type G8ContinuationPlan =
+  | {
+    schemaVersion: "workloom.g8-continuation-plan/v1";
+    kind: "ready";
+    projectId: string; shotId: string;
+    contract: Awaited<ReturnType<typeof productionG8Status>>["contract"];
+    ticket: Awaited<ReturnType<typeof productionG8Status>>["ticket"];
+    next: G8ContinuationNext;
+    warnings: string[];
+    planDigest: string;
+    observedAt: string;
+  }
+  | {
+    schemaVersion: "workloom.g8-continuation-plan/v1";
+    kind: "unavailable";
+    projectId: string; shotId: string;
+    code: "G8_APPROVAL_UNAVAILABLE";
+    message: string;
+  };
+
+/**
+ * Read-only continuation view for an existing current qualification. The
+ * approved ticket is resumed with video.render.submit({ g8ApprovalId }), which
+ * recovers the same qualification and consumes the approval once. This plan
+ * never writes a qualification, approval or provider request.
+ */
+export async function readG8ContinuationPlan(input: { app: AppPool; scope: Scope; projectId: string; shotId: string;
+  env?: NodeJS.ProcessEnv; workDir?: string }): Promise<G8ContinuationPlan> {
+  const status = await productionG8Status(input);
+  if (!status.contract) return { schemaVersion: "workloom.g8-continuation-plan/v1", kind: "unavailable",
+    projectId: input.projectId, shotId: input.shotId, code: "G8_APPROVAL_UNAVAILABLE",
+    message: "当前服务未启用正式提示词合同与付费授权，不能生成 G8 续接计划。" };
+  const plan = {
+    schemaVersion: "workloom.g8-continuation-plan/v1" as const, kind: "ready" as const,
+    projectId: input.projectId, shotId: input.shotId,
+    contract: status.contract, ticket: status.ticket,
+    next: g8ContinuationNext(status.ticket as G8PlanTicket | null),
+    warnings: [
+      "只读计划：不创建资格、不消费审批、不发起供应商请求。",
+      "approval 通过后用同一资格与同一 g8ApprovalId 调用 video.render.submit；审批只核销一次。",
+      "过期、stale 或 rejected 只能基于当前已审源重新资格，不重做 G6/G7。",
+    ],
+  };
+  return { ...plan, planDigest: sha256Json(plan), observedAt: new Date().toISOString() };
 }
 
 /** Reconstruct only the already-issued receipt for a current, unused native approval. */
